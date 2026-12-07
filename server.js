@@ -9,18 +9,21 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
-const { DatabaseSync } = require("node:sqlite");
 const { Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const Busboy = require("busboy");
 const PDFDocument = require("pdfkit");
 const yauzl = require("yauzl");
+const { loadAccounts } = require("./auth_config");
+const { insertRows, loadDatabaseSettings, openDatabase } = require("./db");
+const { createLandfillApi } = require("./landfill_routes");
 const {
-  fetchNspdParcelTile,
-  NspdInputError,
-  searchNspdFeatures,
-  validateSearchQuery,
-} = require("./nspd_client");
+  CadastreInputError,
+  geometryBounds,
+  intersectContour,
+  parseCadastreFile,
+  toPolygons,
+} = require("./cadastre_local");
 
 const ROOT = __dirname;
 const DATA_DIR = path.resolve(process.env.INSPECTION_DATA_DIR || path.join(ROOT, "inspection_data"));
@@ -40,23 +43,10 @@ const MAX_ARCHIVE_IMAGE_BYTES = 128 * 1024 * 1024;
 const MAX_ARCHIVE_IMAGES = 5000;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_LOGIN_BODY_BYTES = 8 * 1024;
-const SESSION_COOKIE = "inspection_session";
+const SESSION_COOKIE = process.env.INSPECTION_PILOT === "1" ? "inspection_pilot_session" : "inspection_session";
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
-const LOCAL_AUTH_CONFIG_PATH = path.join(ROOT, ".auth.local.json");
-const localAuthConfig = fs.existsSync(LOCAL_AUTH_CONFIG_PATH)
-  ? JSON.parse(fs.readFileSync(LOCAL_AUTH_CONFIG_PATH, "utf8"))
-  : {};
-if (
-  !localAuthConfig || typeof localAuthConfig !== "object" || Array.isArray(localAuthConfig)
-  || (localAuthConfig.username !== undefined && typeof localAuthConfig.username !== "string")
-  || (localAuthConfig.password !== undefined && typeof localAuthConfig.password !== "string")
-) {
-  throw new Error(".auth.local.json должен содержать строки username и password.");
-}
-const APP_USERNAME = process.env.APP_USERNAME || localAuthConfig.username || "";
-const APP_PASSWORD = process.env.APP_PASSWORD || localAuthConfig.password || "";
-const PUBLIC_ACCESS = process.env.PUBLIC_ACCESS === "1";
-const AUTH_ENABLED = Boolean(APP_USERNAME && APP_PASSWORD);
+const ADMIN_LOG_PAGE_SIZE = 100;
+const auth = loadAccounts(process.env, path.join(ROOT, ".auth.local.json"));
 const sessions = new Map();
 const loginAttempts = new Map();
 const DRIVE_HOSTS = new Set([
@@ -75,36 +65,8 @@ const FONT_PATHS = [
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(RESULT_DIR, { recursive: true });
 
-const db = new DatabaseSync(DB_PATH);
-db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS analyses (
-    id TEXT PRIMARY KEY, source_name TEXT NOT NULL, kind TEXT NOT NULL,
-    status TEXT NOT NULL, created_at TEXT NOT NULL, operator TEXT NOT NULL,
-    zone TEXT NOT NULL, confidence REAL NOT NULL, frame_count INTEGER DEFAULT 0,
-    source_file_count INTEGER DEFAULT 1, detection_count INTEGER DEFAULT 0,
-    detection_frame_count INTEGER DEFAULT 0, duration_seconds REAL DEFAULT 0,
-    output_rel TEXT, error TEXT
-  );
-  CREATE TABLE IF NOT EXISTS detections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    analysis_id TEXT NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
-    frame_index INTEGER NOT NULL, source_file TEXT NOT NULL DEFAULT '',
-    time_seconds REAL NOT NULL, class_name TEXT NOT NULL, confidence REAL NOT NULL,
-    x1 REAL NOT NULL, y1 REAL NOT NULL, x2 REAL NOT NULL, y2 REAL NOT NULL,
-    image_rel TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'Новая'
-  );
-  CREATE INDEX IF NOT EXISTS detections_analysis_idx ON detections(analysis_id, frame_index);
-  CREATE TABLE IF NOT EXISTS activity_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
-    level TEXT NOT NULL, message TEXT NOT NULL, analysis_id TEXT
-  );
-  CREATE TABLE IF NOT EXISTS reports (
-    id TEXT PRIMARY KEY, analysis_id TEXT NOT NULL UNIQUE
-      REFERENCES analyses(id) ON DELETE CASCADE,
-    report_number TEXT NOT NULL, created_at TEXT NOT NULL
-  );
-`);
+let db;
+let landfillApi;
 
 async function moveFile(from, to) {
   try {
@@ -114,31 +76,6 @@ async function moveFile(from, to) {
     await fsp.copyFile(from, to);
     await fsp.unlink(from);
   }
-}
-
-function ensureColumn(table, column, definition) {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
-  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-}
-ensureColumn("detections", "source_file", "TEXT NOT NULL DEFAULT ''");
-ensureColumn("analyses", "source_file_count", "INTEGER NOT NULL DEFAULT 1");
-
-function validateAccessConfiguration() {
-  if (PUBLIC_ACCESS && (!APP_USERNAME || !APP_PASSWORD)) {
-    throw new Error("Для внешнего доступа задайте APP_USERNAME и APP_PASSWORD.");
-  }
-  if ((APP_USERNAME || APP_PASSWORD) && (!APP_USERNAME || !APP_PASSWORD || APP_USERNAME.includes(":"))) {
-    throw new Error("APP_USERNAME и APP_PASSWORD должны быть заданы; имя пользователя не может содержать двоеточие.");
-  }
-  if (PUBLIC_ACCESS && APP_PASSWORD.length < 16) {
-    throw new Error("Для внешнего доступа пароль APP_PASSWORD должен содержать не менее 16 символов.");
-  }
-}
-
-function timingSafeStringEqual(actual, expected) {
-  const actualBuffer = Buffer.from(actual);
-  const expectedBuffer = Buffer.from(expected);
-  return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
 function escapeHtml(value) {
@@ -168,20 +105,27 @@ function getSessionId(request) {
   return /^[a-f0-9]{64}$/.test(sessionId || "") ? sessionId : null;
 }
 
-function isAuthorized(request) {
-  if (!AUTH_ENABLED) return true;
+function getSessionUser(request) {
   const sessionId = getSessionId(request);
-  if (!sessionId) return false;
-  const expiresAt = sessions.get(sessionId);
-  if (!expiresAt || expiresAt <= Date.now()) {
+  if (!sessionId) return null;
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
     sessions.delete(sessionId);
-    return false;
+    return null;
   }
-  return true;
+  return session.user;
+}
+
+function getLoginAddress(request) {
+  const remoteAddress = request.socket.remoteAddress || "unknown";
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remoteAddress)) return remoteAddress;
+  const forwardedAddress = request.headers["x-forwarded-for"]?.split(",")[0].trim();
+  return forwardedAddress && net.isIP(forwardedAddress) ? forwardedAddress : remoteAddress;
 }
 
 function isLoginRateLimited(request) {
-  const address = request.socket.remoteAddress || "unknown";
+  const address = getLoginAddress(request);
   const attempt = loginAttempts.get(address);
   if (!attempt || attempt.resetAt <= Date.now()) {
     loginAttempts.delete(address);
@@ -191,7 +135,7 @@ function isLoginRateLimited(request) {
 }
 
 function recordLoginFailure(request) {
-  const address = request.socket.remoteAddress || "unknown";
+  const address = getLoginAddress(request);
   const now = Date.now();
   const attempt = loginAttempts.get(address);
   if (!attempt || attempt.resetAt <= now) {
@@ -202,7 +146,7 @@ function recordLoginFailure(request) {
 }
 
 function clearLoginFailures(request) {
-  loginAttempts.delete(request.socket.remoteAddress || "unknown");
+  loginAttempts.delete(getLoginAddress(request));
 }
 
 function sendLoginPage(response, status = 200, message = "") {
@@ -238,19 +182,55 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function logActivity(level, message, analysisId = null) {
-  db.prepare("INSERT INTO activity_logs (created_at,level,message,analysis_id) VALUES (?,?,?,?)")
-    .run(nowIso(), level, message, analysisId);
+const selectActivity = `SELECT l.id,l.created_at,l.level,l.message,l.analysis_id,l.actor_username,a.source_name
+  FROM activity_logs l LEFT JOIN analyses a ON a.id=l.analysis_id`;
+
+function logActivity(actor, level, message, analysisId = null, connection = db) {
+  return connection.run(`INSERT INTO activity_logs (created_at,level,message,analysis_id,actor_username) VALUES (?,?,?,?,?)`,
+    nowIso(), level, message, analysisId, actor);
 }
 
-function ensureReport(analysisId) {
-  const existing = db.prepare("SELECT id FROM reports WHERE analysis_id=?").get(analysisId);
-  if (existing) return existing.id;
+async function sendAdminLogs(response, params) {
+  const actor = params.get("actor");
+  const unassigned = params.get("unassigned");
+  const before = params.get("before");
+  if ((actor !== null && (!actor || actor.length > 64 || unassigned !== null))
+    || (unassigned !== null && unassigned !== "1")
+    || (before !== null && (!/^[1-9]\d{0,15}$/.test(before) || !Number.isSafeInteger(Number(before))))) {
+    return jsonResponse(response, 400, { error: "Некорректные параметры журнала." });
+  }
+  const filters = [];
+  const values = [];
+  if (actor !== null) {
+    filters.push("l.actor_username = ?");
+    values.push(actor);
+  } else if (unassigned === "1") filters.push("l.actor_username IS NULL");
+  if (before !== null) {
+    filters.push("l.id < ?");
+    values.push(Number(before));
+  }
+  const where = filters.length ? ` WHERE ${filters.join(" AND ")}` : "";
+  const items = await db.all(`${selectActivity}${where} ORDER BY l.id DESC LIMIT ?`, ...values, ADMIN_LOG_PAGE_SIZE + 1);
+  const actors = before === null && actor === null && unassigned === null
+    ? (await db.all(`SELECT DISTINCT actor_username FROM activity_logs
+      WHERE actor_username IS NOT NULL ORDER BY actor_username`)).map(row => row.actor_username) : null;
+  const hasMore = items.length > ADMIN_LOG_PAGE_SIZE;
+  if (hasMore) items.pop();
+  return jsonResponse(response, 200, {
+    items,
+    next_before: hasMore ? items.at(-1).id : null,
+    ...(actors ? { actors } : {}),
+  });
+}
+
+async function ensureReport(connection, analysisId) {
   const reportId = crypto.randomUUID().replaceAll("-", "");
   const reportNumber = `REP-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${analysisId.slice(0, 6).toUpperCase()}`;
-  db.prepare("INSERT INTO reports(id,analysis_id,report_number,created_at) VALUES(?,?,?,?)")
-    .run(reportId, analysisId, reportNumber, nowIso());
-  return reportId;
+  const inserted = await connection.get(`INSERT INTO reports(id,analysis_id,report_number,created_at) VALUES(?,?,?,?)
+    ON CONFLICT (analysis_id) DO NOTHING RETURNING id`, reportId, analysisId, reportNumber, nowIso());
+  if (inserted) return { id: reportId, created: true };
+  const existing = await connection.get("SELECT id FROM reports WHERE analysis_id=?", analysisId);
+  return { id: existing.id, created: false };
 }
 
 function jsonResponse(response, status, body) {
@@ -304,23 +284,25 @@ function validateSettings(form) {
   };
 }
 
-async function parseMultipart(request, destination) {
+async function parseMultipart(request, destination, { maxFiles = 20, maxFileBytes = MAX_UPLOAD_BYTES } = {}) {
   await fsp.mkdir(destination, { recursive: true });
   return new Promise((resolve, reject) => {
     let parser;
     try {
       parser = Busboy({
         headers: request.headers,
-        limits: { fileSize: MAX_UPLOAD_BYTES, files: 20, fields: 20, parts: 40 },
+        limits: { fileSize: maxFileBytes, files: maxFiles, fields: 20, parts: maxFiles + 21 },
       });
     } catch (error) {
       reject(new Error("Ожидалась multipart-загрузка файлов."));
       return;
     }
-    const fields = {};
+    const fields = Object.create(null);
     const files = [];
     const pending = [];
     let failure = null;
+    const aborted = () => parser.destroy(new Error("Загрузка прервана."));
+    request.once("aborted", aborted);
     parser.on("field", (name, value) => { fields[name] = value; });
     parser.on("file", (name, stream, info) => {
       if (name !== "files") {
@@ -331,12 +313,15 @@ async function parseMultipart(request, destination) {
       const filePath = path.join(destination, `${crypto.randomUUID()}-${filename}`);
       const record = { filename, path: filePath };
       files.push(record);
-      stream.on("limit", () => { failure = new Error("Файл слишком большой. Максимальный размер — 512 МБ."); });
-      pending.push(pipeline(stream, fs.createWriteStream(filePath)));
+      stream.on("limit", () => { failure ||= new Error(`Файл слишком большой. Максимальный размер — ${Math.floor(maxFileBytes / 1024 ** 2)} МБ.`); });
+      pending.push(pipeline(stream, fs.createWriteStream(filePath)).catch(error => { failure ||= error; }));
     });
-    parser.on("filesLimit", () => { failure = new Error("За один раз можно загрузить не более 20 файлов."); });
-    parser.on("error", error => { failure = error; });
+    parser.on("filesLimit", () => { failure ||= new Error(maxFiles === 1 ? "Выберите ровно один файл." : `За один раз можно загрузить не более ${maxFiles} файлов.`); });
+    parser.on("partsLimit", () => { failure ||= new Error("Слишком много частей в форме загрузки."); });
+    parser.on("fieldsLimit", () => { failure ||= new Error("Слишком много полей в форме загрузки."); });
+    parser.on("error", error => { failure ||= error; });
     parser.on("close", async () => {
+      request.removeListener("aborted", aborted);
       try {
         await Promise.all(pending);
         if (failure) throw failure;
@@ -624,34 +609,100 @@ async function validateStreamUrl(value) {
 const jobs = [];
 const activeJobs = new Map();
 let workerBusy = false;
+let shuttingDown = false;
+let jobInProgress = null;
+let workerProcess = null;
+let workerCurrentJob = null;
+let workerStdoutBuffer = "";
 
-function insertAnalysis({ id, sourceName, kind, conf, operator, zone, sourceFileCount = 1 }) {
-  db.prepare(`INSERT INTO analyses
-    (id,source_name,kind,status,created_at,operator,zone,confidence,source_file_count)
-    VALUES(?,?,?,'processing',?,?,?, ?,?)`)
-    .run(id, sourceName, kind, nowIso(), operator, zone, conf, sourceFileCount);
+function getWorkerProcess() {
+  if (workerProcess && !workerProcess.killed) return workerProcess;
+  const useLauncher = process.platform === "win32" && /^py(?:\.exe)?$/i.test(path.basename(PYTHON));
+  const args = [...(useLauncher ? ["-3"] : []), WORKER_PATH];
+  const env = { ...process.env };
+  delete env.DATABASE_URL;
+  const child = spawn(PYTHON, args, { cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  workerProcess = child;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    workerStdoutBuffer += chunk;
+    let newline;
+    while ((newline = workerStdoutBuffer.indexOf("\n")) >= 0) {
+      const line = workerStdoutBuffer.slice(0, newline);
+      workerStdoutBuffer = workerStdoutBuffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        console.error(`[YOLO worker] Non-protocol output: ${line.slice(0, 300)}`);
+        continue;
+      }
+      const current = workerCurrentJob;
+      if (event.type === "done") workerCurrentJob = null;
+      current?.onEvent(event);
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => {
+    if (workerCurrentJob) workerCurrentJob.onStderr(chunk);
+    else console.error(`[YOLO worker] ${chunk.trimEnd()}`);
+  });
+  child.once("error", error => {
+    workerCurrentJob?.onError(error);
+  });
+  child.once("close", code => {
+    workerProcess = null;
+    workerStdoutBuffer = "";
+    const current = workerCurrentJob;
+    workerCurrentJob = null;
+    current?.onExit(code);
+  });
+  return child;
+}
+
+function runWorkerJob(config, handlers) {
+  if (workerCurrentJob) throw new Error("YOLO worker уже выполняет другую задачу.");
+  const child = getWorkerProcess();
+  workerCurrentJob = handlers;
+  child.stdin.write(`${JSON.stringify(config)}\n`, error => {
+    if (error) handlers.onError(error);
+  });
+  return child;
+}
+
+function insertAnalysis(connection, { id, sourceName, kind, conf, operator, zone, actor, sourceFileCount = 1 }) {
+  return connection.run(`INSERT INTO analyses
+    (id,source_name,kind,status,created_at,operator,zone,confidence,source_file_count,created_by)
+    VALUES(?,?,?,'processing',?,?,?,?,?,?)`, id, sourceName, kind, nowIso(), operator, zone, conf, sourceFileCount, actor);
 }
 
 function enqueueJob(job) {
-  activeJobs.set(job.id, { cancelled: false, child: null });
+  activeJobs.set(job.id, { cancelled: false, started: false, child: null });
   jobs.push(job);
   void processQueue();
 }
 
 async function processQueue() {
-  if (workerBusy) return;
+  if (workerBusy || shuttingDown) return;
   workerBusy = true;
   try {
-    while (jobs.length) {
+    while (jobs.length && !shuttingDown) {
       const job = jobs.shift();
       if (job.cancelled) continue;
-      await processJob(job);
+      activeJobs.get(job.id).started = true;
+      jobInProgress = processJob(job);
+      await jobInProgress;
     }
   } finally {
     workerBusy = false;
-    if (jobs.length) void processQueue();
+    jobInProgress = null;
+    if (jobs.length && !shuttingDown) void processQueue();
   }
 }
+
+const detectionColumns = ["analysis_id", "frame_index", "source_file", "time_seconds", "class_name",
+  "confidence", "x1", "y1", "x2", "y2", "image_rel", "mask_polygon"];
 
 function processJob(job) {
   return new Promise(resolve => {
@@ -665,31 +716,37 @@ function processJob(job) {
     let durationSeconds = 0;
     let workerError = null;
     let stderr = "";
-    let stdoutBuffer = "";
     let settled = false;
+    let eventTail = Promise.resolve();
+    let pendingEvents = 0;
     const stop = activeJobs.get(job.id);
-    const complete = async (code, spawnError = null) => {
+    const complete = async code => {
       if (settled) return;
       settled = true;
       activeJobs.delete(job.id);
-      if (stop?.cancelled) {
-        db.prepare(`UPDATE analyses SET status='completed',frame_count=?,detection_count=?,
-          detection_frame_count=?,duration_seconds=?,output_rel=? WHERE id=?`)
-          .run(frameCount, detectionCount, detectionFrameCount, durationSeconds, job.id, job.id);
-        logActivity("info", `Анализ остановлен: ${frameCount} кадров обработано`, job.id);
-      } else if (spawnError || workerError || code !== 0) {
-        const message = workerError || spawnError?.message || stderr.trim().slice(-2000) || `YOLO worker завершился с кодом ${code}.`;
-        db.prepare("UPDATE analyses SET status='failed',error=? WHERE id=?").run(message.slice(0, 1000), job.id);
-        logActivity("error", `Ошибка анализа ${job.sourceName}: ${message}`, job.id);
-        console.error(`Analysis ${job.id} failed:`, message);
-      } else {
-        db.prepare(`UPDATE analyses SET status='completed',frame_count=?,detection_count=?,
-          detection_frame_count=?,duration_seconds=?,output_rel=? WHERE id=?`)
-          .run(frameCount, detectionCount, detectionFrameCount, durationSeconds, job.id, job.id);
-        if (kind === "archive") ensureReport(job.id);
-        logActivity("success", `Анализ завершён: ${job.sourceName}; кадров: ${frameCount}, детекций: ${detectionCount}`, job.id);
+      try {
+        await db.transaction(async tx => {
+          if (!stop?.cancelled && (workerError || code !== 0)) {
+            const message = workerError || stderr.trim().slice(-2000) || `YOLO worker завершился с кодом ${code}.`;
+            await tx.run("UPDATE analyses SET status='failed',error=? WHERE id=?", message.slice(0, 1000), job.id);
+            await logActivity(job.actor, "error", `Ошибка анализа: ${job.sourceName}`, job.id, tx);
+            console.error(`Analysis ${job.id} failed:`, message);
+            return;
+          }
+          await tx.run(`UPDATE analyses SET status='completed',frame_count=?,detection_count=?,
+            detection_frame_count=?,duration_seconds=?,output_rel=? WHERE id=?`,
+          frameCount, detectionCount, detectionFrameCount, durationSeconds, job.id, job.id);
+          if (stop?.cancelled) await logActivity(job.actor, "info", `Анализ остановлен: ${frameCount} кадров обработано`, job.id, tx);
+          else {
+            if (kind === "archive") await ensureReport(tx, job.id);
+            await logActivity(job.actor, "success", `Анализ завершён: ${job.sourceName}; кадров: ${frameCount}, детекций: ${detectionCount}`, job.id, tx);
+          }
+        });
+      } catch (error) {
+        console.error(`Could not save final state of analysis ${job.id}:`, error.code || error.message);
+      } finally {
+        resolve();
       }
-      resolve();
     };
 
     const startWorker = async () => {
@@ -702,10 +759,10 @@ function processJob(job) {
             const imageCount = await extractPhotoArchive(path.join(folder, job.sourceName), source);
             kind = "archive";
             job.sourceFileCount = imageCount;
-            db.prepare("UPDATE analyses SET source_name=?,kind='archive',source_file_count=? WHERE id=?")
-              .run(job.sourceName, imageCount, job.id);
+            await db.run("UPDATE analyses SET source_name=?,kind='archive',source_file_count=? WHERE id=?",
+              job.sourceName, imageCount, job.id);
           } else {
-            db.prepare("UPDATE analyses SET source_name=? WHERE id=?").run(job.sourceName, job.id);
+            await db.run("UPDATE analyses SET source_name=? WHERE id=?", job.sourceName, job.id);
           }
         }
         await fsp.mkdir(outputDir, { recursive: true });
@@ -726,7 +783,8 @@ function processJob(job) {
           await walk(source);
           if (!workerSource.length) throw new Error("В архиве не найдено фотографий.");
         }
-        const config = JSON.stringify({
+        if (stop?.cancelled || shuttingDown) return await complete(shuttingDown ? 1 : 0);
+        const child = runWorkerJob({
           source: workerSource,
           source_root: workerSourceRoot,
           output_dir: outputDir,
@@ -734,80 +792,66 @@ function processJob(job) {
           kind,
           conf: job.conf,
           imgsz: job.imgsz,
-        });
-        const args = process.platform === "win32"
-          ? ["-3", WORKER_PATH]
-          : [WORKER_PATH];
-        const child = spawn(PYTHON, args, { cwd: ROOT, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-        if (stop) stop.child = child;
-        child.once("error", error => { void complete(null, error); });
-        child.stderr.setEncoding("utf8");
-        child.stderr.on("data", chunk => {
-          stderr = (stderr + chunk).slice(-8000);
-          console.error(`[YOLO ${job.id}] ${chunk.trimEnd()}`);
-        });
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", chunk => {
-          stdoutBuffer += chunk;
-          let newline;
-          while ((newline = stdoutBuffer.indexOf("\n")) >= 0) {
-            const line = stdoutBuffer.slice(0, newline);
-            stdoutBuffer = stdoutBuffer.slice(newline + 1);
-            if (!line.trim()) continue;
-            let event;
-            try { event = JSON.parse(line); } catch {
-              console.error(`[YOLO ${job.id}] Non-protocol output: ${line.slice(0, 300)}`);
-              continue;
-            }
-            if (event.type === "progress") {
-              frameCount = event.frame_count;
-              db.prepare("UPDATE analyses SET frame_count=? WHERE id=?").run(frameCount, job.id);
-            } else if (event.type === "error") {
-              workerError = event.error;
-            } else if (event.type === "frame") {
-              frameCount = event.frame_index;
-              detectionFrameCount += 1;
-              detectionCount += event.detections.length;
-              const insert = db.prepare(`INSERT INTO detections
-                (analysis_id,frame_index,source_file,time_seconds,class_name,confidence,
-                 x1,y1,x2,y2,image_rel) VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
-              db.exec("BEGIN IMMEDIATE");
-              try {
-                for (const detection of event.detections) {
-                  insert.run(
-                    job.id, event.frame_index, event.source_file, event.time_seconds,
-                    detection.class_name, detection.confidence, detection.x1, detection.y1,
-                    detection.x2, detection.y2, event.image_rel,
-                  );
+        }, {
+          onEvent: event => {
+            pendingEvents += 1;
+            child.stdout.pause();
+            eventTail = eventTail.then(async () => {
+              if (event.type === "done") {
+                if (!workerError) {
+                  frameCount = event.frame_count;
+                  detectionCount = event.detection_count;
+                  detectionFrameCount = event.detection_frame_count;
+                  durationSeconds = event.duration_seconds;
                 }
-                db.prepare("UPDATE analyses SET frame_count=?,detection_count=?,detection_frame_count=? WHERE id=?")
-                  .run(frameCount, detectionCount, detectionFrameCount, job.id);
-                db.exec("COMMIT");
-              } catch (error) {
-                db.exec("ROLLBACK");
-                workerError = error.message;
-                stop?.child?.kill();
+                await complete(workerError ? 1 : 0);
+              } else if (event.type === "error") {
+                workerError ||= event.error;
+              } else if (!workerError && event.type === "progress") {
+                await db.run("UPDATE analyses SET frame_count=? WHERE id=?", event.frame_count, job.id);
+                frameCount = event.frame_count;
+              } else if (!workerError && event.type === "frame") {
+                const nextDetectionCount = detectionCount + event.detections.length;
+                await db.transaction(async tx => {
+                  await insertRows(tx, "detections", detectionColumns, event.detections.map(detection => [
+                    job.id, event.frame_index, event.source_file, event.time_seconds, detection.class_name,
+                    detection.confidence, detection.x1, detection.y1, detection.x2, detection.y2, event.image_rel,
+                    detection.mask_polygon ? JSON.stringify(detection.mask_polygon) : null,
+                  ]));
+                  await tx.run("UPDATE analyses SET frame_count=?,detection_count=?,detection_frame_count=? WHERE id=?",
+                    event.frame_index, nextDetectionCount, detectionFrameCount + 1, job.id);
+                });
+                frameCount = event.frame_index;
+                detectionFrameCount += 1;
+                detectionCount = nextDetectionCount;
               }
-            } else if (event.type === "done") {
-              frameCount = event.frame_count;
-              detectionCount = event.detection_count;
-              detectionFrameCount = event.detection_frame_count;
-              durationSeconds = event.duration_seconds;
-            }
-          }
+            }).catch(error => {
+              workerError ||= "Не удалось сохранить ход анализа.";
+              console.error(`Could not save progress of analysis ${job.id}:`, error.code || error.message);
+              if (workerCurrentJob) child.kill();
+            }).finally(() => {
+              pendingEvents -= 1;
+              if (!pendingEvents) child.stdout.resume();
+            });
+          },
+          onStderr: chunk => {
+            stderr = (stderr + chunk).slice(-8000);
+            console.error(`[YOLO ${job.id}] ${chunk.trimEnd()}`);
+          },
+          onError: error => {
+            workerError = error.message;
+            child.kill();
+          },
+          onExit: code => {
+            void eventTail.then(() => {
+              workerError ||= "YOLO worker завершился до завершения задачи.";
+              return complete(code === 0 ? 1 : code ?? 1);
+            });
+          },
         });
-        child.once("close", code => {
-          if (stdoutBuffer.trim()) {
-            try {
-              const event = JSON.parse(stdoutBuffer);
-              if (event.type === "error") workerError = event.error;
-            } catch { workerError ||= "YOLO worker завершился с неполным ответом."; }
-          }
-          void complete(code);
-        });
-        child.stdin.end(config);
+        if (stop) stop.child = child;
       } catch (error) {
-        workerError = error.message;
+        workerError = error.databaseError ? "Не удалось сохранить ход анализа." : error.message;
         void complete(1);
       }
     };
@@ -815,42 +859,45 @@ function processJob(job) {
   });
 }
 
-function collectAnalysis(row) {
+async function collectAnalysis(row) {
   if (!row) return null;
+  const detections = await db.all("SELECT * FROM detections WHERE analysis_id=? ORDER BY frame_index,id", row.id);
   return {
     ...row,
-    detections: db.prepare("SELECT * FROM detections WHERE analysis_id=? ORDER BY frame_index,id").all(row.id),
+    detections: detections.map(detection => ({ ...detection, mask_polygon: detection.mask_polygon ? JSON.parse(detection.mask_polygon) : null })),
   };
 }
 
-function reportData(reportId) {
-  const row = db.prepare(`SELECT r.id report_id,r.report_number,r.created_at report_created_at,a.*
-    FROM reports r JOIN analyses a ON a.id=r.analysis_id WHERE r.id=?`).get(reportId);
-  if (!row) return null;
-  return { ...row, detections: collectAnalysis({ id: row.id }).detections };
+async function reportData(reportId) {
+  return collectAnalysis(await db.get(`SELECT r.id report_id,r.report_number,r.created_at report_created_at,a.*
+    FROM reports r JOIN analyses a ON a.id=r.analysis_id WHERE r.id=?`, reportId));
 }
 
 function analysisListSql(limit = 200) {
-  return db.prepare(`SELECT a.*,r.id report_id FROM analyses a
+  return db.all(`SELECT a.*,r.id report_id FROM analyses a
     LEFT JOIN reports r ON r.analysis_id=a.id
-    ORDER BY a.created_at DESC LIMIT ?`).all(limit);
+    ORDER BY a.created_at DESC LIMIT ?`, limit);
 }
 
-function totalsDashboard() {
-  const totals = db.prepare(`SELECT COUNT(*) analyses,
+async function totalsDashboard() {
+  const start = new Date();
+  start.setUTCDate(start.getUTCDate() - 6);
+  const [totals, recent, classes, daily] = await Promise.all([
+    db.get(`SELECT COUNT(*) analyses,
     SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed,
     SUM(CASE WHEN status IN ('processing','stopping') THEN 1 ELSE 0 END) processing,
     SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed,
     COALESCE(SUM(detection_count),0) detections,COALESCE(SUM(frame_count),0) frames
-    FROM analyses`).get();
-  const recent = db.prepare(`SELECT a.*,r.id report_id FROM analyses a
-    LEFT JOIN reports r ON r.analysis_id=a.id ORDER BY a.created_at DESC LIMIT 8`).all();
-  const classes = db.prepare(`SELECT d.class_name,COUNT(*) count FROM detections d
+    FROM analyses`),
+    db.all(`SELECT a.*,r.id report_id FROM analyses a
+    LEFT JOIN reports r ON r.analysis_id=a.id ORDER BY a.created_at DESC LIMIT 8`),
+    db.all(`SELECT d.class_name,COUNT(*) count FROM detections d
     JOIN analyses a ON a.id=d.analysis_id WHERE a.status='completed'
-    GROUP BY d.class_name ORDER BY count DESC LIMIT 8`).all();
-  const daily = db.prepare(`SELECT substr(created_at,1,10) day,COALESCE(SUM(detection_count),0) count
-    FROM analyses WHERE status='completed' AND created_at>=date('now','-6 day')
-    GROUP BY day ORDER BY day`).all();
+    GROUP BY d.class_name ORDER BY count DESC LIMIT 8`),
+    db.all(`SELECT substr(created_at,1,10) AS day,COALESCE(SUM(detection_count),0) AS count
+      FROM analyses WHERE status='completed' AND created_at>=?
+      GROUP BY day ORDER BY day`, start.toISOString().slice(0, 10)),
+  ]);
   return {
     totals: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value || 0])),
     recent, classes, daily,
@@ -993,7 +1040,7 @@ function makePdf(report, response) {
   doc.end();
 }
 
-async function serveFile(response, baseDirectory, relativePath) {
+async function serveFile(response, baseDirectory, relativePath, cacheControl = "no-cache") {
   const base = path.resolve(baseDirectory);
   const fullPath = path.resolve(base, relativePath);
   if (!fullPath.startsWith(`${base}${path.sep}`) && fullPath !== base) {
@@ -1012,24 +1059,101 @@ async function serveFile(response, baseDirectory, relativePath) {
   response.writeHead(200, {
     "Content-Type": contentType(fullPath),
     "Content-Length": stat.size,
-    "Cache-Control": "public, max-age=3600",
+    "Cache-Control": cacheControl,
   });
-  fs.createReadStream(fullPath).pipe(response);
+  await pipeline(fs.createReadStream(fullPath), response);
+}
+
+function parcelRowToFeature(row) {
+  return {
+    type: "Feature",
+    properties: {
+      id: row.id,
+      cadastral_number: row.cadastral_number,
+      category: row.category,
+      vri: row.vri,
+      declared_area: row.declared_area,
+      layer_name: row.layer_name,
+    },
+    geometry: JSON.parse(row.geometry),
+  };
+}
+
+async function importCadastreLayer(request, actor) {
+  const temporaryDirectory = path.join(os.tmpdir(), `inspection-cadastre-${crypto.randomUUID()}`);
+  try {
+    const { fields, files } = await parseMultipart(request, temporaryDirectory);
+    if (files.length !== 1) throw new CadastreInputError("Загрузите один файл КПТ (.xml) или GeoJSON.");
+    const text = await fsp.readFile(files[0].path, "utf8");
+    const parcels = parseCadastreFile(files[0].filename, text, fields.crs);
+    const name = String(fields.name || "").trim().slice(0, 100) || files[0].filename;
+    const extent = { west: Infinity, south: Infinity, east: -Infinity, north: -Infinity };
+    return await db.transaction(async tx => {
+      const { id: layerId } = await tx.get(
+        "INSERT INTO cadastre_layers (name,source_name,created_at,parcel_count) VALUES (?,?,?,?) RETURNING id",
+        name, files[0].filename, nowIso(), parcels.length,
+      );
+      const columns = ["layer_id", "cadastral_number", "category", "vri", "declared_area", "geometry", "west", "south", "east", "north"];
+      let rows = [];
+      for (const parcel of parcels) {
+        const bounds = geometryBounds(toPolygons(parcel.geometry));
+        extent.west = Math.min(extent.west, bounds.west); extent.east = Math.max(extent.east, bounds.east);
+        extent.south = Math.min(extent.south, bounds.south); extent.north = Math.max(extent.north, bounds.north);
+        rows.push([
+          layerId, parcel.cadastral_number, parcel.category, parcel.vri, parcel.declared_area,
+          JSON.stringify(parcel.geometry), bounds.west, bounds.south, bounds.east, bounds.north,
+        ]);
+        if (rows.length === 200) {
+          await insertRows(tx, "cadastre_parcels", columns, rows);
+          rows = [];
+        }
+      }
+      await insertRows(tx, "cadastre_parcels", columns, rows);
+      await logActivity(actor, "success", `Импортирован кадастровый слой «${name}» (#${layerId})`, null, tx);
+      return { id: layerId, name, parcel_count: parcels.length, bounds: extent };
+    });
+  } finally {
+    await fsp.rm(temporaryDirectory, { recursive: true, force: true });
+  }
+}
+
+async function queryParcels(where, params, limit) {
+  const rows = await db.all(`SELECT p.*, l.name AS layer_name FROM cadastre_parcels p
+    JOIN cadastre_layers l ON l.id = p.layer_id WHERE ${where} LIMIT ?`, ...params, limit);
+  return rows.map(parcelRowToFeature);
+}
+
+async function selectLandfillParcels(bounds, layerId) {
+  const scoped = layerId === undefined ? "" : " AND p.layer_id=?";
+  const params = [bounds.west, bounds.east, bounds.south, bounds.north];
+  if (layerId !== undefined) params.push(layerId);
+  return (await queryParcels(`p.east>=? AND p.west<=? AND p.north>=? AND p.south<=?${scoped}`, params, 5001))
+    .map(feature => ({ ...feature.properties, geometry: feature.geometry }));
+}
+
+function cadastreError(response, error) {
+  if (error instanceof CadastreInputError) {
+    jsonResponse(response, 400, { error: error.message });
+  } else {
+    console.error("Cadastre request failed:", error.databaseError ? error.code || error.name : error);
+    jsonResponse(response, 500, { error: "Не удалось обработать кадастровые данные." });
+  }
 }
 
 async function handleRequest(request, response) {
   const url = new URL(request.url, "http://localhost");
   const pathname = decodeURIComponent(url.pathname);
   const method = request.method;
+  const sessionUser = getSessionUser(request);
   if (method === "GET" && pathname === "/login") {
-    if (!AUTH_ENABLED || isAuthorized(request)) {
+    if (!auth.enabled || sessionUser) {
       response.writeHead(303, { Location: "/", "Cache-Control": "no-store" });
       response.end();
     } else sendLoginPage(response);
     return;
   }
   if (method === "POST" && pathname === "/login") {
-    if (!AUTH_ENABLED) {
+    if (!auth.enabled) {
       response.writeHead(303, { Location: "/", "Cache-Control": "no-store" });
       response.end();
       return;
@@ -1045,23 +1169,18 @@ async function handleRequest(request, response) {
       sendLoginPage(response, 400, error.message);
       return;
     }
-    const username = form.get("username") || "";
-    const password = form.get("password") || "";
-    if (
-      !timingSafeStringEqual(username, APP_USERNAME)
-      || !timingSafeStringEqual(password, APP_PASSWORD)
-    ) {
+    const user = auth.authenticate(form.get("username") || "", form.get("password") || "");
+    if (!user) {
       recordLoginFailure(request);
       sendLoginPage(response, 401, "Неверный логин или пароль.");
       return;
     }
     clearLoginFailures(request);
-    const now = Date.now();
-    for (const [id, expiresAt] of sessions) {
-      if (expiresAt <= now) sessions.delete(id);
-    }
+    await logActivity(user.username, "info", "Вход в систему");
+    const previousSessionId = getSessionId(request);
+    if (previousSessionId) sessions.delete(previousSessionId);
     const sessionId = crypto.randomBytes(32).toString("hex");
-    sessions.set(sessionId, now + SESSION_TTL_MS);
+    sessions.set(sessionId, { user, expiresAt: Date.now() + SESSION_TTL_MS });
     response.writeHead(303, {
       Location: "/",
       "Set-Cookie": sessionCookieOptions(request, sessionId, SESSION_TTL_MS / 1000).join("; "),
@@ -1073,6 +1192,7 @@ async function handleRequest(request, response) {
   if (["GET", "POST"].includes(method) && pathname === "/logout") {
     const sessionId = getSessionId(request);
     if (sessionId) sessions.delete(sessionId);
+    if (sessionUser) await logActivity(sessionUser.username, "info", "Выход из системы");
     response.writeHead(303, {
       Location: "/login",
       "Set-Cookie": sessionCookieOptions(request, "", 0).join("; "),
@@ -1085,7 +1205,7 @@ async function handleRequest(request, response) {
     await serveFile(response, path.join(ROOT, "static"), "login.css");
     return;
   }
-  if (!isAuthorized(request)) {
+  if (auth.enabled && !sessionUser) {
     if (pathname.startsWith("/api/") || pathname === "/auth-check") {
       jsonResponse(response, 401, { error: "Требуется вход в систему." });
     } else {
@@ -1094,6 +1214,7 @@ async function handleRequest(request, response) {
     }
     return;
   }
+  const actor = sessionUser?.username ?? null;
   if (method === "GET" && pathname === "/auth-check") {
     response.writeHead(204, { "Cache-Control": "no-store" });
     response.end();
@@ -1106,14 +1227,26 @@ async function handleRequest(request, response) {
     return;
   }
   if (method === "GET" && pathname === "/") {
-    const html = await fsp.readFile(path.join(ROOT, "templates", "index.html"));
-    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": html.length });
+    const template = await fsp.readFile(path.join(ROOT, "templates", "index.html"), "utf8");
+    const isSuperadmin = sessionUser?.role === "superadmin";
+    const slots = {
+      ACCOUNT_LABEL: sessionUser
+        ? `<span class="account-label" title="${escapeHtml(actor)}">${escapeHtml(actor)}${isSuperadmin && actor !== "СуперАдмин" ? " · СуперАдмин" : ""}</span>` : "",
+      LOGOUT_FORM: sessionUser
+        ? '<form method="post" action="/logout"><button class="btn logout-button" type="submit">Выйти</button></form>' : "",
+      SUPERADMIN_NAV: isSuperadmin
+        ? '<button class="nav-item" type="button" data-page="admin-logs" title="Логи пользователей"><span class="nav-icon" aria-hidden="true">☷</span>Логи пользователей</button>' : "",
+    };
+    const html = Buffer.from(template.replace(/\{\{(ACCOUNT_LABEL|LOGOUT_FORM|SUPERADMIN_NAV)\}\}/g, (_, name) => slots[name]));
+    response.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8", "Content-Length": html.length, "Cache-Control": "no-store",
+    });
     response.end(html);
     return;
   }
   if (method === "GET" && pathname.startsWith("/static/")) {
     const name = pathname.slice("/static/".length);
-    if (["app.js", "cadastre.js", "style.css"].includes(name)) {
+    if (["app.js", "cadastre.js", "landfills.js", "style.css"].includes(name)) {
       await serveFile(response, path.join(ROOT, "static"), name);
       return;
     }
@@ -1128,50 +1261,110 @@ async function handleRequest(request, response) {
     ]);
     const leafletAsset = leafletAssets.get(name);
     if (!leafletAsset) return jsonResponse(response, 404, { error: "Файл не найден." });
-    await serveFile(response, path.join(ROOT, "node_modules", "leaflet", "dist"), leafletAsset);
+    await serveFile(response, path.join(ROOT, "node_modules", "leaflet", "dist"), leafletAsset, "public, max-age=3600");
     return;
   }
-  if (method === "GET" && pathname === "/api/cadastre/search") {
-    let query;
-    let themeId;
+  if (await landfillApi.handle(request, response, pathname, method, actor)) return;
+  if (method === "GET" && pathname === "/api/cadastre/layers") {
+    jsonResponse(response, 200, await db.all(
+      "SELECT id,name,source_name,created_at,parcel_count FROM cadastre_layers ORDER BY id DESC",
+    ));
+    return;
+  }
+  if (method === "POST" && pathname === "/api/cadastre/layers") {
     try {
-      query = validateSearchQuery(url.searchParams.get("query"));
-      themeId = Number(url.searchParams.get("themeId") || 1);
-      const featureCollection = await searchNspdFeatures(query, themeId);
-      jsonResponse(response, 200, featureCollection);
+      jsonResponse(response, 201, await importCadastreLayer(request, actor));
     } catch (error) {
-      const invalidRequest = error instanceof NspdInputError;
-      if (!invalidRequest) console.error("NSPD cadastral search failed:", error);
-      jsonResponse(response, invalidRequest ? 400 : 502, {
-        error: invalidRequest ? error.message : `Не удалось получить данные из НСПД: ${error.message}`,
-      });
+      cadastreError(response, error);
     }
     return;
   }
-  if (method === "GET" && pathname === "/api/cadastre/wms") {
+  const layerMatch = /^\/api\/cadastre\/layers\/(\d+)$/.exec(pathname);
+  if (method === "DELETE" && layerMatch) {
+    const id = Number(layerMatch[1]);
+    const removed = Number.isSafeInteger(id) && await db.transaction(async tx => {
+      const row = await tx.get("DELETE FROM cadastre_layers WHERE id=? RETURNING id,name", id);
+      if (row) await logActivity(actor, "info", `Удалён кадастровый слой «${row.name}» (#${row.id})`, null, tx);
+      return row;
+    });
+    if (!removed) return jsonResponse(response, 404, { error: "Слой не найден." });
+    jsonResponse(response, 200, { ok: true });
+    return;
+  }
+  if (method === "GET" && pathname === "/api/cadastre/parcels") {
+    const bbox = (url.searchParams.get("bbox") || "").split(",").map(Number);
+    if (bbox.length !== 4 || !bbox.every(Number.isFinite) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) {
+      jsonResponse(response, 400, { error: "Параметр bbox должен быть west,south,east,north." });
+      return;
+    }
+    const features = await queryParcels(
+      "p.east >= ? AND p.west <= ? AND p.north >= ? AND p.south <= ?",
+      [bbox[0], bbox[2], bbox[1], bbox[3]], 2001,
+    );
+    jsonResponse(response, 200, {
+      type: "FeatureCollection", features: features.slice(0, 2000), truncated: features.length > 2000,
+    });
+    return;
+  }
+  if (method === "GET" && pathname === "/api/cadastre/search") {
+    const query = String(url.searchParams.get("query") || "").trim();
+    if (query.length < 3 || query.length > 100) {
+      jsonResponse(response, 400, { error: "Введите от 3 до 100 символов кадастрового номера." });
+      return;
+    }
+    const escaped = query.replace(/[\\%_]/g, "\\$&");
+    jsonResponse(response, 200, {
+      type: "FeatureCollection",
+      features: await queryParcels("p.cadastral_number LIKE ? ESCAPE '\\'", [`%${escaped}%`], 100),
+    });
+    return;
+  }
+  if (method === "POST" && pathname === "/api/cadastre/intersect") {
     try {
-      const tile = await fetchNspdParcelTile(url.searchParams);
-      response.writeHead(200, {
-        "Content-Type": "image/png",
-        "Content-Length": tile.length,
-        "Cache-Control": "public, max-age=300",
-      });
-      response.end(tile);
+      const body = await readJson(request);
+      const bounds = geometryBounds(toPolygons(body.geometry));
+      const candidates = await queryParcels(
+        "p.east >= ? AND p.west <= ? AND p.north >= ? AND p.south <= ?",
+        [bounds.west, bounds.east, bounds.south, bounds.north], 5001,
+      );
+      if (candidates.length > 5000) {
+        return jsonResponse(response, 422, { error: "Слишком много участков для расчёта. Уменьшите размер контура." });
+      }
+      jsonResponse(response, 200, intersectContour(body.geometry,
+        candidates.map(feature => ({ ...feature.properties, geometry: feature.geometry }))));
     } catch (error) {
-      const invalidRequest = error instanceof NspdInputError;
-      if (!invalidRequest) console.error("NSPD cadastral WMS request failed:", error);
-      jsonResponse(response, invalidRequest ? 400 : 502, {
-        error: invalidRequest ? error.message : `Не удалось загрузить кадастровый слой НСПД: ${error.message}`,
-      });
+      if (error instanceof SyntaxError) jsonResponse(response, 400, { error: "Некорректный JSON." });
+      else cadastreError(response, error);
     }
     return;
   }
   if (method === "GET" && pathname === "/api/dashboard") {
-    jsonResponse(response, 200, totalsDashboard());
+    jsonResponse(response, 200, await totalsDashboard());
     return;
   }
   if (method === "GET" && pathname === "/api/analyses") {
-    jsonResponse(response, 200, analysisListSql());
+    jsonResponse(response, 200, await analysisListSql());
+    return;
+  }
+  if (method === "GET" && pathname === "/api/detections/recent") {
+    const rows = await db.all(`WITH recent_analyses AS (
+        SELECT id,source_name,created_at FROM analyses
+        WHERE status='completed' ORDER BY created_at DESC LIMIT 4
+      ), ranked_frames AS (
+        SELECT a.id analysis_id,a.source_name,a.created_at,d.frame_index,d.image_rel,
+          d.class_name,d.confidence,
+          ROW_NUMBER() OVER (PARTITION BY a.id,d.image_rel ORDER BY d.id) frame_rank
+        FROM recent_analyses a JOIN detections d ON d.analysis_id=a.id
+      ), selected_frames AS (
+        SELECT *,ROW_NUMBER() OVER (
+          PARTITION BY analysis_id ORDER BY frame_index DESC,image_rel DESC
+        ) position
+        FROM ranked_frames WHERE frame_rank=1
+      )
+      SELECT analysis_id,source_name,frame_index,image_rel,class_name,confidence
+      FROM selected_frames WHERE position<=4
+      ORDER BY created_at DESC,frame_index DESC LIMIT 8`);
+    jsonResponse(response, 200, rows);
     return;
   }
   if (method === "POST" && pathname === "/api/analyses") {
@@ -1198,21 +1391,24 @@ async function handleRequest(request, response) {
           source = path.join(folder, "extracted");
           sourceFileCount = await extractPhotoArchive(sourcePath, source);
         } else kind = IMAGE_EXTENSIONS.has(extension) ? "image" : "video";
-        insertAnalysis({
-          id, sourceName: file.filename, kind, conf: settings.conf, operator: settings.operator,
-          zone: settings.zone, sourceFileCount,
+        await db.transaction(async tx => {
+          await insertAnalysis(tx, {
+            id, sourceName: file.filename, kind, conf: settings.conf, operator: settings.operator,
+            zone: settings.zone, actor, sourceFileCount,
+          });
+          await logActivity(actor, "info", kind === "archive"
+            ? `Запущен анализ ${sourceFileCount} фотографий из архива ${file.filename}`
+            : `Запущен анализ файла ${file.filename}`, id, tx);
         });
-        logActivity("info", kind === "archive"
-          ? `Запущен анализ ${sourceFileCount} фотографий из архива ${file.filename}`
-          : `Запущен анализ файла ${file.filename}`, id);
         enqueueJob({
           id, sourceName: file.filename, kind, source, conf: settings.conf, imgsz: settings.imgsz,
-          operator: settings.operator, zone: settings.zone, sourceFileCount,
+          actor,
         });
         pending.push({ id, source_name: file.filename, status: "processing", kind, source_file_count: sourceFileCount });
       }
       jsonResponse(response, 202, { analyses: pending });
     } catch (error) {
+      if (error.databaseError) throw error;
       jsonResponse(response, error.message.includes("слишком большой") ? 413 : 400, { error: error.message });
     } finally {
       await fsp.rm(batchDirectory, { recursive: true, force: true });
@@ -1228,43 +1424,49 @@ async function handleRequest(request, response) {
       const id = crypto.randomUUID().replaceAll("-", "");
       const kind = driveId ? "drive" : "stream";
       const sourceName = driveId ? `Google Drive · ${driveId}` : new URL(streamUrl).hostname || "stream";
-      insertAnalysis({ id, sourceName, kind, conf: settings.conf, operator: settings.operator, zone: settings.zone });
-      logActivity("info", driveId
-        ? `Запущено скачивание и анализ файла Google Drive: ${sourceName}`
-        : `Запущен анализ потока ${sourceName}`, id);
+      await db.transaction(async tx => {
+        await insertAnalysis(tx, { id, sourceName, kind, conf: settings.conf, operator: settings.operator, zone: settings.zone, actor });
+        await logActivity(actor, "info", driveId
+          ? `Запущено скачивание и анализ файла Google Drive: ${sourceName}`
+          : `Запущен анализ потока ${sourceName}`, id, tx);
+      });
       enqueueJob({
         id, sourceName, kind, source: streamUrl, conf: settings.conf, imgsz: settings.imgsz,
-        operator: settings.operator, zone: settings.zone,
+        actor,
       });
       jsonResponse(response, 202, { analyses: [{ id, source_name: sourceName, status: "processing", kind }] });
     } catch (error) {
+      if (error.databaseError) throw error;
       jsonResponse(response, 400, { error: error.message });
     }
     return;
   }
   let match = pathname.match(/^\/api\/analyses\/([a-f0-9]+)$/);
   if (method === "GET" && match) {
-    const analysis = collectAnalysis(db.prepare(`SELECT a.*,r.id report_id FROM analyses a
-      LEFT JOIN reports r ON r.analysis_id=a.id WHERE a.id=?`).get(match[1]));
+    const analysis = await collectAnalysis(await db.get(`SELECT a.*,r.id report_id FROM analyses a
+      LEFT JOIN reports r ON r.analysis_id=a.id WHERE a.id=?`, match[1]));
     jsonResponse(response, analysis ? 200 : 404, analysis || { error: "Анализ не найден." });
     return;
   }
   match = pathname.match(/^\/api\/analyses\/([a-f0-9]+)\/stop$/);
   if (method === "POST" && match) {
-    const analysis = db.prepare("SELECT id FROM analyses WHERE id=?").get(match[1]);
+    const analysis = await db.get("SELECT id FROM analyses WHERE id=?", match[1]);
     if (!analysis) return jsonResponse(response, 404, { error: "Анализ не найден." });
     const active = activeJobs.get(match[1]);
-    if (!active) return jsonResponse(response, 409, { error: "Анализ уже завершён или ещё не запущен." });
+    if (!active || active.cancelled) return jsonResponse(response, 409, { error: "Анализ уже завершён или останавливается." });
     active.cancelled = true;
-    db.prepare("UPDATE analyses SET status='stopping' WHERE id=?").run(match[1]);
-    logActivity("info", "Запрошена остановка анализа", match[1]);
-    if (active.child) active.child.kill();
-    else {
+    const queuedStop = !active.started;
+    if (queuedStop) {
       const queued = jobs.find(job => job.id === match[1]);
       if (queued) queued.cancelled = true;
       activeJobs.delete(match[1]);
-      db.prepare("UPDATE analyses SET status='failed',error='Анализ отменён до запуска.' WHERE id=?").run(match[1]);
     }
+    await db.transaction(async tx => {
+      if (queuedStop) await tx.run("UPDATE analyses SET status='failed',error='Анализ отменён до запуска.' WHERE id=?", match[1]);
+      else await tx.run("UPDATE analyses SET status='stopping' WHERE id=? AND status='processing'", match[1]);
+      await logActivity(actor, "info", "Запрошена остановка анализа", match[1], tx);
+    });
+    active.child?.kill();
     jsonResponse(response, 200, { status: "stopping" });
     return;
   }
@@ -1274,56 +1476,78 @@ async function handleRequest(request, response) {
       const body = await readJson(request);
       const allowed = new Set(["Новая", "Проверена", "В плане ремонта", "Требует ремонта"]);
       if (!allowed.has(body.review_status)) return jsonResponse(response, 400, { error: "Недопустимый статус проверки." });
-      const update = db.prepare("UPDATE detections SET review_status=? WHERE id=?").run(body.review_status, Number(match[1]));
-      if (!update.changes) return jsonResponse(response, 404, { error: "Детекция не найдена." });
-      jsonResponse(response, 200, { id: Number(match[1]), review_status: body.review_status });
-    } catch (error) { jsonResponse(response, 400, { error: error.message }); }
+      const id = Number(match[1]);
+      const found = Number.isSafeInteger(id) && await db.transaction(async tx => {
+        const updated = await tx.get(`UPDATE detections SET review_status=? WHERE id=? AND review_status<>?
+          RETURNING analysis_id`, body.review_status, id, body.review_status);
+        if (!updated) return Boolean(await tx.get("SELECT id FROM detections WHERE id=?", id));
+        await logActivity(actor, "info", `Изменён статус детекции #${id}: ${body.review_status}`, updated.analysis_id, tx);
+        return true;
+      });
+      if (!found) return jsonResponse(response, 404, { error: "Детекция не найдена." });
+      jsonResponse(response, 200, { id, review_status: body.review_status });
+    } catch (error) {
+      if (error.databaseError) throw error;
+      jsonResponse(response, 400, { error: error.message });
+    }
     return;
   }
   if (method === "GET" && pathname === "/api/logs") {
-    const rows = db.prepare(`SELECT l.*,a.source_name FROM activity_logs l
-      LEFT JOIN analyses a ON a.id=l.analysis_id ORDER BY l.id DESC LIMIT 300`).all();
+    const rows = actor === null
+      ? await db.all(`${selectActivity} WHERE l.actor_username IS NULL ORDER BY l.id DESC LIMIT 300`)
+      : await db.all(`${selectActivity} WHERE l.actor_username = ? ORDER BY l.id DESC LIMIT 300`, actor);
     jsonResponse(response, 200, rows);
     return;
   }
+  if (method === "GET" && pathname === "/api/admin/logs") {
+    if (sessionUser?.role !== "superadmin") {
+      return jsonResponse(response, 403, { error: "Журнал пользователей доступен только СуперАдмину." });
+    }
+    await sendAdminLogs(response, url.searchParams);
+    return;
+  }
   if (method === "GET" && pathname === "/api/reports") {
-    const rows = db.prepare(`SELECT r.id report_id,r.report_number,r.created_at report_created_at,a.*
-      FROM reports r JOIN analyses a ON a.id=r.analysis_id ORDER BY r.created_at DESC LIMIT 200`).all();
+    const rows = await db.all(`SELECT r.id report_id,r.report_number,r.created_at report_created_at,a.*
+      FROM reports r JOIN analyses a ON a.id=r.analysis_id ORDER BY r.created_at DESC LIMIT 200`);
     jsonResponse(response, 200, rows);
     return;
   }
   match = pathname.match(/^\/api\/analyses\/([a-f0-9]+)\/report$/);
   if (method === "POST" && match) {
-    const analysis = db.prepare("SELECT * FROM analyses WHERE id=?").get(match[1]);
+    const analysis = await db.get("SELECT id,status,source_name FROM analyses WHERE id=?", match[1]);
     if (!analysis) return jsonResponse(response, 404, { error: "Анализ не найден." });
     if (analysis.status !== "completed") return jsonResponse(response, 409, { error: "Отчёт доступен после завершения анализа." });
-    const reportId = ensureReport(analysis.id);
-    logActivity("success", `Создан отчёт по анализу ${analysis.source_name}`, analysis.id);
-    jsonResponse(response, 200, { report_id: reportId });
+    const report = await db.transaction(async tx => {
+      const result = await ensureReport(tx, analysis.id);
+      if (result.created) await logActivity(actor, "success", `Создан отчёт по анализу ${analysis.source_name}`, analysis.id, tx);
+      return result;
+    });
+    jsonResponse(response, 200, { report_id: report.id });
     return;
   }
   match = pathname.match(/^\/api\/reports\/([a-f0-9]+)$/);
   if (method === "GET" && match) {
-    const report = reportData(match[1]);
+    const report = await reportData(match[1]);
     jsonResponse(response, report ? 200 : 404, report || { error: "Отчёт не найден." });
     return;
   }
   match = pathname.match(/^\/api\/reports\/([a-f0-9]+)\/export\.json$/);
   if (method === "GET" && match) {
-    const report = reportData(match[1]);
+    const report = await reportData(match[1]);
     if (!report) return jsonResponse(response, 404, { error: "Отчёт не найден." });
     const body = Buffer.from(JSON.stringify(report, null, 2));
     response.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Disposition": `attachment; filename="report-${report.report_number}.json"`,
       "Content-Length": body.length,
+      "Cache-Control": "private, no-store",
     });
     response.end(body);
     return;
   }
   match = pathname.match(/^\/api\/reports\/([a-f0-9]+)\/pdf$/);
   if (method === "GET" && match) {
-    const report = reportData(match[1]);
+    const report = await reportData(match[1]);
     if (!report) return jsonResponse(response, 404, { error: "Отчёт не найден." });
     try { makePdf(report, response); } catch (error) {
       console.error("PDF export failed:", error);
@@ -1334,12 +1558,12 @@ async function handleRequest(request, response) {
   }
   match = pathname.match(/^\/files\/([a-f0-9]+)\/(.+)$/);
   if (method === "GET" && match) {
-    await serveFile(response, path.join(RESULT_DIR, match[1]), match[2]);
+    await serveFile(response, path.join(RESULT_DIR, match[1]), match[2], "private, no-store");
     return;
   }
   match = pathname.match(/^\/api\/analyses\/([a-f0-9]+)\/video$/);
   if (method === "GET" && match) {
-    const analysis = db.prepare("SELECT source_name,kind,status FROM analyses WHERE id=?").get(match[1]);
+    const analysis = await db.get("SELECT source_name,kind,status FROM analyses WHERE id=?", match[1]);
     if (!analysis) return jsonResponse(response, 404, { error: "Анализ не найден." });
     if (analysis.status !== "completed" || !["video", "stream", "drive"].includes(analysis.kind)) {
       return jsonResponse(response, 409, { error: "Размеченное видео ещё не готово." });
@@ -1353,51 +1577,94 @@ async function handleRequest(request, response) {
     const stat = await fsp.stat(candidate);
     response.writeHead(200, {
       "Content-Type": contentType(candidate),
-      "Content-Disposition": `attachment; filename="annotated-${path.parse(analysis.source_name).name}${path.extname(candidate)}"`,
+      "Content-Disposition": `attachment; filename="annotated${path.extname(candidate)}"; filename*=UTF-8''${encodeURIComponent(`annotated-${path.parse(analysis.source_name).name}${path.extname(candidate)}`).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`)}`,
       "Content-Length": stat.size,
+      "Cache-Control": "private, no-store",
     });
-    fs.createReadStream(candidate).pipe(response);
+    await pipeline(fs.createReadStream(candidate), response);
     return;
   }
   jsonResponse(response, 404, { error: "Маршрут не найден." });
 }
 
-function startServer() {
-  validateAccessConfiguration();
-  const stale = db.prepare("SELECT id FROM analyses WHERE status IN ('processing','stopping')").all();
-  for (const row of stale) {
-    db.prepare("UPDATE analyses SET status='failed',error='Сервер был перезапущен во время анализа.' WHERE id=?").run(row.id);
-    logActivity("error", "Задача завершена: Node.js сервер перезапустился.", row.id);
-  }
+async function startServer() {
+  db = await openDatabase(loadDatabaseSettings(), DB_PATH);
+  landfillApi = createLandfillApi({ db, root: ROOT, dataDir: DATA_DIR, python: PYTHON, parseMultipart, moveFile, readJson,
+    jsonResponse, serveFile, fontPaths: FONT_PATHS, logActivity, selectParcels: selectLandfillParcels });
+  let ready = false;
+  let onLostDatabase;
+  const port = Number(process.env.PORT || 5000);
   const server = http.createServer((request, response) => {
+    if (!ready) return jsonResponse(response, 503, { error: "Сервер запускается или завершает работу." });
     void handleRequest(request, response).catch(error => {
-      console.error("Request failed:", error);
+      if (error.databaseError) console.error("Database request failed:", error.code || error.name);
+      else console.error("Request failed:", error);
       if (!response.headersSent) {
-        const status = error.message.includes("слишком большой") ? 413 : 500;
-        jsonResponse(response, status, { error: error.message || "Внутренняя ошибка сервера." });
+        const status = !error.databaseError && error.message.includes("слишком большой") ? 413 : 500;
+        const message = error.databaseError ? "Не удалось выполнить операцию с базой данных." : error.message;
+        jsonResponse(response, status, { error: message || "Внутренняя ошибка сервера." });
       } else response.destroy(error);
     });
   });
-  const port = Number(process.env.PORT || 5000);
-  server.listen(port, "127.0.0.1", () => {
-    console.log(`Inspection AI Node.js server listening at http://127.0.0.1:${port}`);
-    console.log(`SQLite database: ${DB_PATH}`);
-    console.log(`YOLO worker: ${PYTHON} ${WORKER_PATH}`);
-  });
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => {
-      server.close(() => {
-        db.close();
-        process.exit(0);
-      });
-      for (const job of activeJobs.values()) job.child?.kill();
-      setTimeout(() => process.exit(1), 5000).unref();
+  try {
+    await db.acquireInstance?.(error => {
+      console.error("Lost PostgreSQL instance lock:", error.code || error.name);
+      if (onLostDatabase) onLostDatabase();
+      else process.exit(1);
     });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+    await db.transaction(async tx => {
+      const stale = await tx.all(`UPDATE analyses SET status='failed',error='Сервер был перезапущен во время анализа.'
+        WHERE status IN ('processing','stopping') RETURNING id,created_by`);
+      for (const row of stale) {
+        await logActivity(row.created_by, "error", "Задача завершена: Node.js сервер перезапустился.", row.id, tx);
+      }
+    });
+  } catch (error) {
+    server.close();
+    await db.close();
+    throw error;
+  }
+  ready = true;
+  const authCleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [id, session] of sessions) if (session.expiresAt <= now) sessions.delete(id);
+    for (const [address, attempt] of loginAttempts) if (attempt.resetAt <= now) loginAttempts.delete(address);
+  }, 5 * 60 * 1000).unref();
+  server.once("close", () => clearInterval(authCleanup));
+  console.log(`Inspection AI Node.js server listening at http://127.0.0.1:${server.address().port}`);
+  console.log(db.backend === "postgres" ? "Database: PostgreSQL" : `SQLite database: ${DB_PATH}`);
+  console.log(`YOLO worker: ${PYTHON} ${WORKER_PATH}`);
+  const shutdown = exitCode => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    ready = false;
+    server.close(() => {
+      void (async () => {
+        try { await jobInProgress; await db.close(); } catch { exitCode = 1; }
+        process.exit(exitCode);
+      })();
+    });
+    workerProcess?.kill();
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  onLostDatabase = () => shutdown(1);
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => shutdown(0));
   }
   return server;
 }
 
-if (require.main === module) startServer();
+if (require.main === module) startServer().catch(error => {
+  console.error("Startup failed:", error.databaseError || error.code ? (error.code || error.name) : error.message);
+  process.exitCode = 1;
+});
 
 module.exports = {
   extractPhotoArchive,

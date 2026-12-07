@@ -1,3 +1,6 @@
 node_modules/
 inspection_data/
 .auth.local.json
+.db.local.json
+__pycache__/
+*.pt

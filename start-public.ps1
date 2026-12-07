@@ -60,8 +60,8 @@ try {
     if ($node.HasExited) {
       throw "Node.js exited during startup. See $logDirectory\node-public-error.log"
     }
-    $httpStatus = & curl.exe --silent --output NUL --max-time 2 --write-out "%{http_code}" "http://127.0.0.1:$port/"
-    if ($LASTEXITCODE -eq 0 -and $httpStatus -in @("200", "401")) { break }
+    $httpStatus = & curl.exe --silent --output NUL --max-time 2 --write-out "%{http_code}" "http://127.0.0.1:$port/auth-check"
+    if ($LASTEXITCODE -eq 0 -and $httpStatus -eq "401") { break }
   } while ((Get-Date) -lt $deadline)
 
   if ((Get-Date) -ge $deadline) {

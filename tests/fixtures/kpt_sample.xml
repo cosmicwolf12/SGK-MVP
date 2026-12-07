@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- СИНТЕТИЧЕСКИЙ ПРИМЕР. НЕ РЕАЛЬНЫЕ ДАННЫЕ. Кадастровые номера и координаты вымышлены.
+     Путь cadastral_blocks/cadastral_block и геометрия contours/contour/entity_spatial/spatials_elements/spatial_element/ordinates/ordinate/x,y
+     подтверждены по открытому коду парсеров (VeraLevchenko/KPT_ZOUIT_XML, dm-korottsev/rosreestr-xml-to-gis-converter).
+     Путь record_data/base_data/land_records и sk_id НЕ подтверждены по XSD. В МСК x = север, y = восток. -->
+<extract_cadastral_plan_territory>
+  <cadastral_blocks>
+    <cadastral_block>
+      <cadastral_number>63:32:0000000</cadastral_number>
+      <record_data><base_data><land_records>
+        <land_record>
+          <object><common_data><cad_number>63:32:0000000:9001</cad_number></common_data></object>
+          <params>
+            <category><type><code>003001000000</code><value>Земли сельскохозяйственного назначения</value></type></category>
+            <permitted_use><permitted_use_established><by_document>Для сельскохозяйственного производства</by_document></permitted_use_established></permitted_use>
+            <area><value>40000</value></area>
+          </params>
+          <contours_location><contours><contour><entity_spatial>
+            <sk_id>МСК-63 зона 1 (пример)</sk_id>
+            <spatials_elements><spatial_element><ordinates>
+              <ordinate><x>400000.00</x><y>1300000.00</y><ord_nmb>1</ord_nmb></ordinate>
+              <ordinate><x>400200.00</x><y>1300000.00</y><ord_nmb>2</ord_nmb></ordinate>
+              <ordinate><x>400200.00</x><y>1300200.00</y><ord_nmb>3</ord_nmb></ordinate>
+              <ordinate><x>400000.00</x><y>1300200.00</y><ord_nmb>4</ord_nmb></ordinate>
+              <ordinate><x>400000.00</x><y>1300000.00</y><ord_nmb>1</ord_nmb></ordinate>
+            </ordinates></spatial_element></spatials_elements>
+          </entity_spatial></contour></contours></contours_location>
+        </land_record>
+      </land_records></base_data></record_data>
+    </cadastral_block>
+  </cadastral_blocks>
+</extract_cadastral_plan_territory>

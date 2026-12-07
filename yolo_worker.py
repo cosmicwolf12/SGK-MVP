@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
+import time
 import traceback
 from collections import defaultdict
 from contextlib import redirect_stdout
@@ -18,21 +20,18 @@ def emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
-def main() -> int:
-    try:
-        config = json.loads(sys.stdin.readline())
-        source = config["source"]
-        source_root = Path(config["source_root"]).resolve()
-        output_dir = Path(config["output_dir"]).resolve()
-        model_path = Path(config["model_path"]).resolve()
-        if not model_path.is_file():
-            raise FileNotFoundError(f"Файл модели не найден: {model_path}")
+def process_job(config: dict, model: YOLO) -> None:
+    source = config["source"]
+    source_root = Path(config["source_root"]).resolve()
+    output_dir = Path(config["output_dir"]).resolve()
+    is_stream = config["kind"] == "stream"
+    is_video = config["kind"] in {"video", "stream", "drive"}
+    fps = duration = 0.0
+    frame_count = detection_count = detection_frame_count = 0
+    next_progress = time.monotonic()
+    detection_frame_indexes: dict[str, int] = defaultdict(int)
 
-        with redirect_stdout(sys.stderr):
-            model = YOLO(str(model_path))
-        is_stream = config["kind"] == "stream"
-        is_video = config["kind"] in {"video", "stream", "drive"}
-        fps = duration = 0.0
+    try:
         if is_video and not is_stream and isinstance(source, str):
             capture = cv2.VideoCapture(source)
             if not capture.isOpened():
@@ -55,8 +54,6 @@ def main() -> int:
             "exist_ok": True,
             "verbose": False,
         }
-        frame_count = detection_count = detection_frame_count = 0
-        detection_frame_indexes: dict[str, int] = defaultdict(int)
         results = iter(model.predict(**options))
         while True:
             try:
@@ -88,17 +85,24 @@ def main() -> int:
                 if not cv2.imwrite(str(image_path), result.plot(labels=False, conf=False)):
                     raise OSError(f"Не удалось сохранить кадр с детекцией: {image_path}")
                 names = result.names
-                for coords, score, class_id in zip(
+                masks = result.masks.xy if result.masks is not None else []
+                for index, (coords, score, class_id) in enumerate(zip(
                     boxes.xyxy.cpu().tolist(),
                     boxes.conf.cpu().tolist(),
                     boxes.cls.int().cpu().tolist(),
-                ):
+                )):
                     class_name = (
                         names.get(class_id, str(class_id))
                         if isinstance(names, dict)
                         else names[class_id]
                     )
                     class_name = CLASS_NAME_ALIASES.get(str(class_name), str(class_name))
+                    mask_polygon = None
+                    if index < len(masks) and len(masks[index]) >= 3:
+                        step = max(1, math.ceil(len(masks[index]) / 200))
+                        points = [[round(float(x), 2), round(float(y), 2)] for x, y in masks[index][::step]]
+                        if len(points) >= 3 and all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+                            mask_polygon = points
                     detections.append({
                         "class_name": class_name,
                         "confidence": float(score),
@@ -106,6 +110,7 @@ def main() -> int:
                         "y1": float(coords[1]),
                         "x2": float(coords[2]),
                         "y2": float(coords[3]),
+                        "mask_polygon": mask_polygon,
                     })
                 emit({
                     "type": "frame",
@@ -115,21 +120,49 @@ def main() -> int:
                     "image_rel": image_rel.as_posix(),
                     "detections": detections,
                 })
-            else:
+            elif time.monotonic() >= next_progress:
                 emit({"type": "progress", "frame_count": frame_count})
-
-        emit({
-            "type": "done",
-            "frame_count": frame_count,
-            "detection_count": detection_count,
-            "detection_frame_count": detection_frame_count,
-            "duration_seconds": duration,
-        })
-        return 0
+                next_progress = time.monotonic() + 1
     except Exception as exc:
         print(traceback.format_exc(), file=sys.stderr, flush=True)
         emit({"type": "error", "error": str(exc)})
-        return 1
+
+    emit({
+        "type": "done",
+        "frame_count": frame_count,
+        "detection_count": detection_count,
+        "detection_frame_count": detection_frame_count,
+        "duration_seconds": duration,
+    })
+
+
+def main() -> int:
+    model: YOLO | None = None
+    model_path: Path | None = None
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            config = json.loads(line)
+            requested_model_path = Path(config["model_path"]).resolve()
+            if not requested_model_path.is_file():
+                raise FileNotFoundError(f"Файл модели не найден: {requested_model_path}")
+            if model is None or requested_model_path != model_path:
+                with redirect_stdout(sys.stderr):
+                    model = YOLO(str(requested_model_path))
+                model_path = requested_model_path
+            process_job(config, model)
+        except Exception as exc:
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            emit({"type": "error", "error": str(exc)})
+            emit({
+                "type": "done",
+                "frame_count": 0,
+                "detection_count": 0,
+                "detection_frame_count": 0,
+                "duration_seconds": 0.0,
+            })
+    return 0
 
 
 if __name__ == "__main__":

@@ -2,14 +2,16 @@ const content = document.querySelector("#page-content");
 const breadcrumb = document.querySelector("#breadcrumb-current");
 const toastRegion = document.querySelector("#toast-region");
 const state = {
-  page: "statistics", selectedFiles: [], pollTimer: null,
-  cadastreMap: null,
+  page: "statistics", view: 0, selectedFiles: [], pollTimer: null, pollInFlight: false,
+  cadastreMap: null, trendData: [], logAnalyses: [],
 };
 const pageNames = {
   statistics: "СТАТИСТИКА",
+  landfills: "РЕЕСТР СВАЛОК",
   map: "КАДАСТРОВАЯ КАРТА",
   upload: "ЗАГРУЗКА ВИДЕО",
   logs: "ЛОГИ ОБНАРУЖЕНИЯ",
+  "admin-logs": "ЛОГИ ПОЛЬЗОВАТЕЛЕЙ",
   reports: "ОТЧЁТЫ",
 };
 
@@ -36,16 +38,20 @@ function toast(message, kind = "success") {
 }
 
 function setPage(page) {
+  window.destroyLandfillMap?.();
   if (state.cadastreMap) {
     state.cadastreMap.remove();
     state.cadastreMap = null;
   }
   state.page = page;
+  const view = ++state.view;
   document.querySelectorAll(".nav-item").forEach(button => {
     button.classList.toggle("active", button.dataset.page === page);
   });
   breadcrumb.textContent = pageNames[page] || "ОТЧЁТ";
+  content.innerHTML = `<div class="loading">Загружаю…</div>`;
   renderPage().catch(error => {
+    if (view !== state.view) return;
     content.innerHTML = `<div class="card empty-state">${escapeHtml(error.message)}</div>`;
     toast(error.message, "error");
   });
@@ -135,9 +141,12 @@ function drawTrend(canvas, data) {
 }
 
 async function renderStatistics() {
+  const view = state.view;
   const dashboard = await api("/api/dashboard");
+  if (view !== state.view) return;
   const totals = dashboard.totals;
   const recent = dashboard.recent;
+  const peak = Math.max(...dashboard.classes.map(row => row.count), 1);
   content.innerHTML = `
     ${heading("Статистика", "Сводка по обработанным фотографиям, видео и найденным объектам.",
       `<button class="btn btn-primary" data-nav="upload">＋ Новый анализ</button>`)}
@@ -150,16 +159,16 @@ async function renderStatistics() {
     <div class="two-col">
       <div class="card card-pad"><div class="section-title"><h2>Динамика детекций</h2><span class="chart-legend"><i class="legend-dot"></i>Объекты</span></div><div class="chart-wrap"><canvas id="trend-chart" aria-label="Динамика количества детекций за неделю"></canvas></div></div>
       <div class="card card-pad"><div class="section-title"><h2>Классы модели</h2><small>По уверенности модели</small></div>
-        <div class="bar-chart">${dashboard.classes.length ? dashboard.classes.map(item => {
-          const peak = Math.max(...dashboard.classes.map(row => row.count), 1);
-          return `<div class="bar-row"><span class="bar-name" title="${escapeHtml(item.class_name)}">${escapeHtml(item.class_name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, item.count / peak * 100)}%"></div></div><span class="bar-count">${item.count}</span></div>`;
-        }).join("") : `<div class="empty-inline">Пока нет завершённых анализов.</div>`}</div>
+        <div class="bar-chart">${dashboard.classes.length ? dashboard.classes.map(item =>
+          `<div class="bar-row"><span class="bar-name" title="${escapeHtml(item.class_name)}">${escapeHtml(item.class_name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, item.count / peak * 100)}%"></div></div><span class="bar-count">${item.count}</span></div>`
+        ).join("") : `<div class="empty-inline">Пока нет завершённых анализов.</div>`}</div>
       </div>
     </div>
     <div class="card card-pad"><div class="section-title"><h2>Последние анализы</h2><button class="btn" data-nav="logs">Все логи →</button></div>
       ${analysisTable(recent)}
     </div>`;
-  drawTrend(content.querySelector("#trend-chart"), dashboard.daily);
+  state.trendData = dashboard.daily;
+  drawTrend(content.querySelector("#trend-chart"), state.trendData);
 }
 
 function analysisTable(rows) {
@@ -185,7 +194,9 @@ function setSelectedFiles(files) {
 }
 
 async function renderUpload() {
+  const view = state.view;
   const analyses = await api("/api/analyses");
+  if (view !== state.view) return;
   content.innerHTML = `
     ${heading("Загрузка медиа", "Загрузите фотографии или видео для анализа моделью компьютерного зрения.")}
     <div class="upload-layout">
@@ -230,7 +241,7 @@ async function renderUpload() {
   document.querySelector("#upload-form").addEventListener("submit", submitFiles);
   document.querySelector("#stream-form").addEventListener("submit", submitStream);
   await refreshUploadDetections();
-  if (analyses.some(item => item.status === "processing")) startPolling();
+  if (analyses.some(isActiveAnalysis)) startPolling();
 }
 
 function jobMarkup(item) {
@@ -255,7 +266,7 @@ async function submitFiles(event) {
     const result = await api("/api/analyses", { method: "POST", body: formData });
     state.selectedFiles = [];
     form.reset();
-    document.querySelector("#file-list").innerHTML = `<div class="empty-inline">Файлы не выбраны</div>`;
+    if (form.isConnected) setSelectedFiles([]);
     toast(`Поставлено в очередь файлов: ${result.analyses.length}`);
     startPolling();
     await refreshUploadJobs();
@@ -280,21 +291,32 @@ async function submitStream(event) {
   finally { button.disabled = false; }
 }
 
+function isActiveAnalysis(item) {
+  return item.status === "processing" || item.status === "stopping";
+}
+
 function startPolling() {
   if (state.pollTimer) return;
   state.pollTimer = window.setInterval(async () => {
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
     try {
       const analyses = await api("/api/analyses");
       if (state.page === "upload") await refreshUploadJobs(analyses);
-      if (state.page === "statistics") await renderStatistics();
-      if (state.page === "logs") await renderLogs();
-      if (!analyses.some(item => item.status === "processing" || item.status === "stopping")) {
+      else if (state.page === "statistics") await renderStatistics();
+      else if (state.page === "logs") await renderLogs(analyses);
+      if (!analyses.some(isActiveAnalysis)) {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
-        if (state.page === "upload") await refreshUploadDetections();
         toast("Очередь анализа завершена.");
       }
-    } catch (error) { toast(error.message, "error"); clearInterval(state.pollTimer); state.pollTimer = null; }
+    } catch (error) {
+      toast(error.message, "error");
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    } finally {
+      state.pollInFlight = false;
+    }
   }, 2500);
 }
 
@@ -309,13 +331,8 @@ async function refreshUploadJobs(analyses) {
 async function refreshUploadDetections() {
   const container = document.querySelector("#upload-detections");
   if (!container) return;
-  const completed = (await api("/api/analyses")).filter(item => item.status === "completed").slice(0, 4);
-  const detections = [];
-  for (const analysis of completed) {
-    const detail = await api(`/api/analyses/${encodeURIComponent(analysis.id)}`);
-    detail.detections.slice(0, 4).forEach(item => detections.push({ ...item, source_name: detail.source_name, analysis_id: detail.id }));
-  }
-  container.innerHTML = detections.length ? detections.slice(0, 8).map(defectCard).join("") : `<div class="empty-inline">Детекции появятся после завершения анализа.</div>`;
+  const detections = await api("/api/detections/recent");
+  container.innerHTML = detections.length ? detections.map(defectCard).join("") : `<div class="empty-inline">Детекции появятся после завершения анализа.</div>`;
 }
 
 async function stopAnalysis(id) {
@@ -326,7 +343,9 @@ async function stopAnalysis(id) {
 }
 
 async function renderReports() {
+  const view = state.view;
   const reports = await api("/api/reports");
+  if (view !== state.view) return;
   content.innerHTML = `
     ${heading("Отчёты", "Сохранённые инспекции: подробные детекции, статус проверки и экспорт PDF.",
       `<button class="btn" data-nav="logs">К анализам →</button>`)}
@@ -354,14 +373,19 @@ function filterReports() {
 }
 
 async function showReport(reportId) {
+  const view = state.view;
   const report = await api(`/api/reports/${encodeURIComponent(reportId)}`);
+  if (view !== state.view) return;
+  state.view += 1;
+  state.page = "report-detail";
   breadcrumb.textContent = "ОТЧЁТ";
   content.innerHTML = reportDetailMarkup(report);
   bindDetailActions(report);
 }
 
 function reportDetailMarkup(report) {
-  const title = `Инспекция ${report.zone || report.source_name}`;
+  const title = `Инспекция ${escapeHtml(report.zone || report.source_name)}`;
+  const seenFrames = new Set();
   const tableRows = report.detections.map((item, index) => `
     <tr><td class="mono">#${String(index + 1).padStart(2, "0")}</td>
       <td><strong>${escapeHtml(item.class_name)}</strong><div class="report-card-meta">${report.kind === "archive" ? `${escapeHtml(item.source_file)} · ` : ""}Кадр ${item.frame_index}${["video", "stream", "drive"].includes(report.kind) ? ` · ${Number(item.time_seconds).toFixed(2)} сек.` : ""}</div></td>
@@ -372,6 +396,11 @@ function reportDetailMarkup(report) {
       </select></td>
       <td><button class="btn" data-preview="${fileUrl(report.id, item.image_rel)}">Кадр</button></td>
     </tr>`).join("");
+  const frames = report.detections.filter(item => {
+    if (seenFrames.has(item.image_rel)) return false;
+    seenFrames.add(item.image_rel);
+    return true;
+  });
   return `
     <div class="detail-header"><div><button class="btn" data-nav="reports">← Назад к отчётам</button><div class="page-heading" style="margin:15px 0 0">${heading(title, `${escapeHtml(report.report_number)} · Создан ${formatDate(report.report_created_at)}`)}</div></div>
       <div class="detail-actions">${["video", "stream", "drive"].includes(report.kind) ? `<a class="btn" href="/api/analyses/${encodeURIComponent(report.id)}/video">⇩ Видео с разметкой</a>` : ""}
@@ -387,7 +416,7 @@ function reportDetailMarkup(report) {
       ${report.detections.length ? `<div class="table-wrap"><table><thead><tr><th>№</th><th>Класс / кадр</th><th>Координаты X1,Y1 – X2,Y2</th><th>Уверенность</th><th>Статус проверки</th><th>Изображение</th></tr></thead><tbody>${tableRows}</tbody></table></div>` : `<div class="empty-inline">Модель не обнаружила объектов на этом материале.</div>`}
     </div>
     <div class="card card-pad" style="margin-top:14px"><div class="section-title"><h2>Кадры с детекциями</h2><small>${report.detection_frame_count} изображений</small></div>
-      ${report.detections.length ? `<div class="image-grid">${report.detections.filter((item,index,array) => array.findIndex(other => other.image_rel === item.image_rel) === index).map(item => `<div class="image-tile" data-preview="${fileUrl(report.id, item.image_rel)}"><img loading="lazy" src="${fileUrl(report.id, item.image_rel)}" alt="Кадр ${item.frame_index} с детекциями"><div class="image-tile-info"><strong>Кадр ${item.frame_index}</strong>${escapeHtml(item.class_name)} · ${(item.confidence*100).toFixed(1)}%</div></div>`).join("")}</div>` : `<div class="empty-inline">Изображения для показа отсутствуют.</div>`}
+      ${frames.length ? `<div class="image-grid">${frames.map(item => `<div class="image-tile" data-preview="${fileUrl(report.id, item.image_rel)}"><img loading="lazy" src="${fileUrl(report.id, item.image_rel)}" alt="Кадр ${item.frame_index} с детекциями"><div class="image-tile-info"><strong>Кадр ${item.frame_index}</strong>${escapeHtml(item.class_name)} · ${(item.confidence*100).toFixed(1)}%</div></div>`).join("")}</div>` : `<div class="empty-inline">Изображения для показа отсутствуют.</div>`}
     </div>`;
 }
 
@@ -428,28 +457,99 @@ function showImage(src) {
   document.body.append(modal);
 }
 
-async function renderLogs() {
-  const analyses = await api("/api/analyses");
-  content.innerHTML = `
+async function renderLogs(analyses) {
+  if (!content.querySelector("#event-log")) {
+    state.logAnalyses = [];
+    content.innerHTML = `
     ${heading("Логи обнаружения", "Состояние задач, число обработанных кадров и результаты модели.")}
     <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Загрузить медиа</button></div>
       <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
-      <div id="analysis-table">${analysisTable(analyses)}</div>
+      <div id="analysis-table"><div class="loading">Загружаю…</div></div>
     </div>
-    <div class="card card-pad" style="margin-top:14px"><div class="section-title"><h2>Журнал событий</h2><small>Последние действия системы</small></div><div id="event-log"><div class="loading">Загружаю…</div></div></div>`;
-  document.querySelector("#analysis-search").addEventListener("input", filterAnalyses);
-  document.querySelector("#analysis-state").addEventListener("change", filterAnalyses);
-  const logs = await api("/api/logs");
-  document.querySelector("#event-log").innerHTML = logs.length ? `<div class="log-list">${logs.map(item => `<div class="log-row"><span class="mono">${formatDate(item.created_at)}</span>${statusBadge(item.level === "success" ? "completed" : item.level === "error" ? "failed" : "processing")}<span class="log-message">${escapeHtml(item.message)}</span><span class="log-source">${escapeHtml(item.source_name || "")}</span></div>`).join("")}</div>` : `<div class="empty-inline">Событий пока нет.</div>`;
+      <div class="card card-pad" style="margin-top:14px"><div class="section-title"><h2>Журнал событий</h2><small>События вашей учётной записи</small></div><div id="event-log"><div class="loading">Загружаю…</div></div></div>`;
+    content.querySelector("#analysis-search").addEventListener("input", filterAnalyses);
+    content.querySelector("#analysis-state").addEventListener("change", filterAnalyses);
+  }
+  const eventLog = content.querySelector("#event-log");
+  const [rows, logs] = await Promise.all([analyses ?? api("/api/analyses"), api("/api/logs")]);
+  if (!eventLog.isConnected) return;
+  state.logAnalyses = rows;
+  filterAnalyses();
+  eventLog.innerHTML = logListMarkup(logs);
 }
 
 function filterAnalyses() {
-  const query = document.querySelector("#analysis-search").value.trim().toLowerCase();
-  const status = document.querySelector("#analysis-state").value;
-  api("/api/analyses").then(rows => {
-    const filtered = rows.filter(row => row.source_name.toLowerCase().includes(query) && (!status || row.status === status));
-    document.querySelector("#analysis-table").innerHTML = analysisTable(filtered);
-  }).catch(error => toast(error.message, "error"));
+  const query = content.querySelector("#analysis-search").value.trim().toLowerCase();
+  const status = content.querySelector("#analysis-state").value;
+  const filtered = state.logAnalyses.filter(row => row.source_name.toLowerCase().includes(query) && (!status || row.status === status));
+  content.querySelector("#analysis-table").innerHTML = analysisTable(filtered);
+}
+
+function logListMarkup(items, showActor = false) {
+  const levels = {
+    info: ["Событие", "blue"], success: ["Успех", "green"], error: ["Ошибка", "red"],
+  };
+  if (!items.length) return `<div class="empty-inline">Событий пока нет.</div>`;
+  return `<div class="log-list">${items.map(item => {
+    const [label, tone] = levels[item.level] || levels.info;
+    const actor = showActor ? `<small class="log-actor">${escapeHtml(item.actor_username ?? "Без привязки к пользователю")}</small>` : "";
+    return `<div class="log-row"><span class="mono">${formatDate(item.created_at)}</span><span class="badge badge-${tone}">${label}</span><span class="log-message">${actor}${escapeHtml(item.message)}</span><span class="log-source">${escapeHtml(item.source_name || "")}</span></div>`;
+  }).join("")}</div>`;
+}
+
+async function renderAdminLogs() {
+  content.innerHTML = `
+    ${heading("Логи пользователей", "Журнал действий учётных записей и событий обработки. Доступен только СуперАдмину.")}
+    <div class="card card-pad" id="admin-log-panel">
+      <div class="section-title"><h2>Журнал пользователей</h2><button class="btn" type="button" id="admin-log-refresh">Обновить</button></div>
+      <div class="filter-row"><label class="field">Пользователь<select id="admin-log-actor"><option value="">Все пользователи</option><option value="-">Без привязки к пользователю</option></select></label></div>
+      <div class="log-feedback" id="admin-log-feedback" role="status"></div>
+      <div id="admin-log-items"></div>
+      <div class="log-actions"><button class="btn" type="button" id="admin-log-more" hidden>Показать более ранние</button></div>
+    </div>`;
+  const panel = content.querySelector("#admin-log-panel");
+  const filter = panel.querySelector("#admin-log-actor");
+  const refresh = panel.querySelector("#admin-log-refresh");
+  const more = panel.querySelector("#admin-log-more");
+  const feedback = panel.querySelector("#admin-log-feedback");
+  const list = panel.querySelector("#admin-log-items");
+  let nextBefore = null;
+
+  async function load(append = false) {
+    const params = new URLSearchParams();
+    if (filter.value === "-") params.set("unassigned", "1");
+    else if (filter.value) params.set("actor", filter.value.slice(2));
+    if (append) params.set("before", nextBefore);
+    else {
+      nextBefore = null;
+      more.hidden = true;
+      list.replaceChildren();
+    }
+    refresh.disabled = filter.disabled = more.disabled = true;
+    feedback.textContent = "Загружаю события…";
+    try {
+      const result = await api(`/api/admin/logs?${params}`);
+      if (!panel.isConnected) return;
+      if (result.actors) {
+        filter.length = 2;
+        for (const username of result.actors) filter.add(new Option(username, `u:${username}`));
+      }
+      if (append) list.insertAdjacentHTML("beforeend", logListMarkup(result.items, true));
+      else list.innerHTML = logListMarkup(result.items, true);
+      nextBefore = result.next_before;
+      more.hidden = nextBefore === null;
+      feedback.textContent = `Показано событий: ${list.querySelectorAll(".log-row").length}`;
+    } catch (error) {
+      if (panel.isConnected) feedback.textContent = error.message;
+    } finally {
+      refresh.disabled = filter.disabled = more.disabled = false;
+    }
+  }
+
+  filter.addEventListener("change", () => load());
+  refresh.addEventListener("click", () => load());
+  more.addEventListener("click", () => load(true));
+  await load();
 }
 
 async function renderMap() {
@@ -457,9 +557,11 @@ async function renderMap() {
 }
 
 async function renderPage() {
+  if (state.page === "landfills") return window.renderLandfillRegistry();
   if (state.page === "statistics") return renderStatistics();
   if (state.page === "upload") return renderUpload();
   if (state.page === "logs") return renderLogs();
+  if (state.page === "admin-logs") return renderAdminLogs();
   if (state.page === "reports") return renderReports();
   if (state.page === "map") return renderMap();
 }
@@ -475,9 +577,11 @@ document.addEventListener("click", async event => {
   if (stop) return stopAnalysis(stop.dataset.stop);
   const create = event.target.closest("[data-create-report]");
   if (create) {
+    const view = state.view;
     try {
       await api(`/api/analyses/${encodeURIComponent(create.dataset.createReport)}/report`, { method: "POST" });
       toast("Отчёт создан.");
+      if (view !== state.view) return;
       if (state.page === "reports") await renderReports();
       else if (state.page === "upload") await refreshUploadJobs();
       else if (state.page === "logs") await renderLogs();
@@ -492,20 +596,20 @@ document.addEventListener("click", async event => {
   }
   const details = event.target.closest("[data-details]");
   if (details) {
+    const view = state.view;
     try {
-      await api(`/api/analyses/${encodeURIComponent(details.dataset.details)}/report`, { method: "POST" });
-      const reports = await api("/api/reports");
-      const report = reports.find(item => item.id === details.dataset.details);
-      if (report) await showReport(report.report_id);
+      const report = await api(`/api/analyses/${encodeURIComponent(details.dataset.details)}/report`, { method: "POST" });
+      if (view === state.view) await showReport(report.report_id);
     } catch (error) { toast(error.message, "error"); }
   }
 });
 
 window.addEventListener("resize", () => {
-  if (state.page === "statistics") renderStatistics().catch(error => toast(error.message, "error"));
+  const canvas = content.querySelector("#trend-chart");
+  if (state.page === "statistics" && canvas) drawTrend(canvas, state.trendData);
 });
 
 setPage("statistics");
 api("/api/analyses").then(rows => {
-  if (rows.some(item => item.status === "processing")) startPolling();
+  if (rows.some(isActiveAnalysis)) startPolling();
 }).catch(error => toast(error.message, "error"));

@@ -6,10 +6,11 @@
   <meta name="theme-color" content="#f6f8fb">
   <title>Inspection AI · Контроль состояния</title>
   <link rel="stylesheet" href="/static/vendor/leaflet.css">
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=3">
   <script defer src="/static/vendor/leaflet.js"></script>
-  <script defer src="/static/app.js"></script>
+  <script defer src="/static/app.js?v=3"></script>
   <script defer src="/static/cadastre.js"></script>
+  <script defer src="/static/landfills.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -20,9 +21,11 @@
       <div class="nav-caption">РАБОЧЕЕ ПРОСТРАНСТВО</div>
       <nav class="nav-list" aria-label="Основная навигация">
         <button class="nav-item active" data-page="statistics"><span class="nav-icon">▦</span>Статистика</button>
+        <button class="nav-item" data-page="landfills" title="Реестр свалок"><span class="nav-icon" aria-hidden="true">◉</span>Реестр свалок</button>
         <button class="nav-item" data-page="map"><span class="nav-icon">⌖</span>Кадастровая карта</button>
         <button class="nav-item" data-page="upload"><span class="nav-icon">⇧</span>Загрузка видео</button>
         <button class="nav-item" data-page="logs"><span class="nav-icon">≋</span>Логи обнаружения</button>
+        {{SUPERADMIN_NAV}}
         <button class="nav-item" data-page="reports"><span class="nav-icon">▤</span>Отчёты</button>
         <a class="nav-item nav-link" href="/training/" target="_blank" rel="noopener noreferrer" title="Streamlit: дообучение модели"><span class="nav-icon">⚙</span>Дообучение модели</a>
       </nav>
@@ -37,7 +40,8 @@
         <div class="breadcrumbs"><span>МОНИТОРИНГ</span><i>/</i><strong id="breadcrumb-current">СТАТИСТИКА</strong></div>
         <div class="topbar-actions">
           <div class="system-status"><span class="online-dot"></span>СИСТЕМА АКТИВНА</div>
-          <form method="post" action="/logout"><button class="btn logout-button" type="submit">Выйти</button></form>
+          {{ACCOUNT_LABEL}}
+          {{LOGOUT_FORM}}
         </div>
       </header>
       <div id="toast-region" class="toast-region" aria-live="polite"></div>
