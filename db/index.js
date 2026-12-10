@@ -91,6 +91,12 @@ async function openPostgres(url) {
       await tx.get("SELECT pg_advisory_xact_lock(?::bigint)", instanceLock + 1);
       await tx.run(createTables(true));
       await tx.run("ALTER TABLE detections ADD COLUMN IF NOT EXISTS mask_polygon TEXT");
+      await tx.run(`ALTER TABLE analyses
+        ADD COLUMN IF NOT EXISTS model_task TEXT NOT NULL DEFAULT 'detect',
+        ADD COLUMN IF NOT EXISTS model_name TEXT,
+        ADD COLUMN IF NOT EXISTS region_model_name TEXT,
+        ADD COLUMN IF NOT EXISTS classified_frame_count INTEGER NOT NULL DEFAULT 0`);
+      await tx.run("ALTER TABLE classifications ADD COLUMN IF NOT EXISTS regions_json TEXT");
       await tx.run(indexes);
     });
   } catch (error) {

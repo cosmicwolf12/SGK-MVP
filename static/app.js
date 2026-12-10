@@ -9,8 +9,8 @@ const pageNames = {
   statistics: "СТАТИСТИКА",
   landfills: "РЕЕСТР СВАЛОК",
   map: "КАДАСТРОВАЯ КАРТА",
-  upload: "ЗАГРУЗКА ВИДЕО",
-  logs: "ЛОГИ ОБНАРУЖЕНИЯ",
+  upload: "ЗАГРУЗКА МЕДИА",
+  logs: "ЛОГИ АНАЛИЗА",
   "admin-logs": "ЛОГИ ПОЛЬЗОВАТЕЛЕЙ",
   reports: "ОТЧЁТЫ",
 };
@@ -71,6 +71,16 @@ function duration(seconds) {
   if (!seconds) return "—";
   const total = Math.round(seconds);
   return `${Math.floor(total / 60)}м ${String(total % 60).padStart(2, "0")}с`;
+}
+
+function percentage(value) {
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function analysisOutcome(item) {
+  return item.model_task === "classify"
+    ? `Кадров с типом: ${item.classified_frame_count}`
+    : `Детекций: ${item.detection_count || 0}`;
 }
 
 function statusBadge(status) {
@@ -146,50 +156,54 @@ async function renderStatistics() {
   if (view !== state.view) return;
   const totals = dashboard.totals;
   const recent = dashboard.recent;
-  const peak = Math.max(...dashboard.classes.map(row => row.count), 1);
+  const showWaste = totals.waste_analyses > 0 || totals.detections === 0;
+  const classes = showWaste ? dashboard.waste_types : dashboard.classes;
+  const peak = Math.max(...classes.map(row => row.count), 1);
+  const trendLabel = showWaste ? "Кадры с типом мусора" : "Детекции";
   content.innerHTML = `
-    ${heading("Статистика", "Сводка по обработанным фотографиям, видео и найденным объектам.",
+    ${heading("Статистика", "Сводка по анализу фотографий и видео.",
       `<button class="btn btn-primary" data-nav="upload">＋ Новый анализ</button>`)}
     <div class="stats-grid">
       <div class="card stat-card"><div class="stat-label">Всего анализов</div><div class="stat-value">${totals.analyses}</div><div class="stat-foot">Загружено файлов</div></div>
-      <div class="card stat-card"><div class="stat-label">Найдено объектов</div><div class="stat-value">${totals.detections}</div><div class="stat-foot">По всем завершённым запускам</div></div>
+      <div class="card stat-card"><div class="stat-label">${trendLabel}</div><div class="stat-value">${showWaste ? totals.classified_frames : totals.detections}</div><div class="stat-foot">По завершённым анализам</div></div>
       <div class="card stat-card"><div class="stat-label">Обработано кадров</div><div class="stat-value">${totals.frames}</div><div class="stat-foot">Фото и кадры видео</div></div>
       <div class="card stat-card"><div class="stat-label">Активные задачи</div><div class="stat-value">${totals.processing}</div><div class="stat-foot">${totals.failed} задач с ошибкой</div></div>
     </div>
     <div class="two-col">
-      <div class="card card-pad"><div class="section-title"><h2>Динамика детекций</h2><span class="chart-legend"><i class="legend-dot"></i>Объекты</span></div><div class="chart-wrap"><canvas id="trend-chart" aria-label="Динамика количества детекций за неделю"></canvas></div></div>
-      <div class="card card-pad"><div class="section-title"><h2>Классы модели</h2><small>По уверенности модели</small></div>
-        <div class="bar-chart">${dashboard.classes.length ? dashboard.classes.map(item =>
-          `<div class="bar-row"><span class="bar-name" title="${escapeHtml(item.class_name)}">${escapeHtml(item.class_name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, item.count / peak * 100)}%"></div></div><span class="bar-count">${item.count}</span></div>`
-        ).join("") : `<div class="empty-inline">Пока нет завершённых анализов.</div>`}</div>
+      <div class="card card-pad"><div class="section-title"><h2>Динамика за неделю</h2><span class="chart-legend"><i class="legend-dot"></i>${trendLabel}</span></div><div class="chart-wrap"><canvas id="trend-chart" aria-label="${trendLabel} за неделю"></canvas></div></div>
+      <div class="card card-pad"><div class="section-title"><h2>${showWaste ? "Типы мусора" : "Классы модели"}</h2><small>${showWaste ? "По числу кадров" : "По числу детекций"}</small></div>
+        <div class="bar-chart">${classes.length ? classes.map(item => {
+          const label = escapeHtml(item.class_label || item.class_name);
+          return `<div class="bar-row"><span class="bar-name" title="${label}">${label}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, item.count / peak * 100)}%"></div></div><span class="bar-count">${item.count}</span></div>`;
+        }).join("") : `<div class="empty-inline">Пока нет результатов для сводки.</div>`}</div>
       </div>
     </div>
     <div class="card card-pad"><div class="section-title"><h2>Последние анализы</h2><button class="btn" data-nav="logs">Все логи →</button></div>
       ${analysisTable(recent)}
     </div>`;
-  state.trendData = dashboard.daily;
+  state.trendData = showWaste
+    ? dashboard.daily.map(row => ({ day: row.day, count: row.classified_frames })) : dashboard.daily;
   drawTrend(content.querySelector("#trend-chart"), state.trendData);
 }
 
 function analysisTable(rows) {
   if (!rows.length) return `<div class="empty-inline">Анализов пока нет. Загрузите фото или видео, чтобы начать.</div>`;
-  return `<div class="table-wrap"><table><thead><tr><th>ФАЙЛ</th><th>ТИП</th><th>СТАТУС</th><th>КАДРЫ</th><th>ДЕТЕКЦИИ</th><th>ДАТА</th><th></th></tr></thead><tbody>
+  return `<div class="table-wrap"><table><thead><tr><th>ФАЙЛ</th><th>ТИП</th><th>СТАТУС</th><th>КАДРЫ</th><th>РЕЗУЛЬТАТ</th><th>ДАТА</th><th></th></tr></thead><tbody>
     ${rows.map(item => `<tr>
       <td><strong>${escapeHtml(item.source_name)}</strong><div class="report-card-meta">${escapeHtml(item.zone || "Не указан")} · ${escapeHtml(item.operator || "Оператор")}</div></td>
       <td>${item.kind === "archive" ? "Фотоархив · " + item.source_file_count + " фото" : item.kind === "image" ? "Фото" : item.kind === "stream" ? "Поток" : "Видео"}</td>
-      <td>${statusBadge(item.status)}</td><td>${item.frame_count || 0}</td><td>${item.detection_count || 0}</td>
+      <td>${statusBadge(item.status)}</td><td>${item.frame_count || 0}</td><td>${analysisOutcome(item)}</td>
       <td>${formatDate(item.created_at)}</td><td>${openReportButton(item)} ${item.status === "completed" ? `<button class="btn" data-details="${escapeHtml(item.id)}">Детали</button>` : ""}</td>
     </tr>`).join("")}</tbody></table></div>`;
 }
 
 function setSelectedFiles(files) {
   const accepted = files.filter(file => /\.(jpe?g|png|bmp|webp|tiff?|mp4|avi|mov|mkv|webm|m4v|zip)$/i.test(file.name));
-  state.selectedFiles = accepted.slice(0, 20);
+  state.selectedFiles = accepted;
   const list = document.querySelector("#file-list");
   if (list) list.innerHTML = state.selectedFiles.length
     ? state.selectedFiles.map(file => `<div class="file-chip">${escapeHtml(file.name)} · ${(file.size / 1024 / 1024).toFixed(1)} МБ</div>`).join("")
     : `<div class="empty-inline">Файлы не выбраны</div>`;
-  if (files.length > 20) toast("За один раз можно загрузить не более 20 файлов.", "error");
   if (accepted.length !== files.length) toast("Часть файлов пропущена: поддерживаются фото, видео и ZIP-архивы с фотографиями.", "error");
 }
 
@@ -203,7 +217,7 @@ async function renderUpload() {
       <div class="upload-stack">
         <form id="upload-form" class="card card-pad">
           <label class="dropzone" id="dropzone" for="media-files">
-            <span><span class="upload-symbol">⇧</span><strong>Перетащите фото, видео или ZIP-архив</strong><p>В ZIP фотографии ищутся во всех папках и обрабатываются одним заданием с общим отчётом.<br>JPG, PNG, MP4, MOV, AVI, ZIP · до 512 МБ за загрузку</p><span class="btn">Выбрать файлы</span>
+            <span><span class="upload-symbol">⇧</span><strong>Перетащите фото, видео или ZIP-архив</strong><p>В ZIP фотографии ищутся во всех папках и обрабатываются одним заданием с общим отчётом.<br>JPG, PNG, MP4, MOV, AVI, ZIP</p><span class="btn">Выбрать файлы</span>
               <span class="file-list" id="file-list"><span class="empty-inline">Файлы не выбраны</span></span>
             </span>
           </label>
@@ -212,7 +226,7 @@ async function renderUpload() {
             <label class="field">Участок / объект<input name="zone" maxlength="100" placeholder="Например: Сектор A-12"></label>
             <label class="field">Оператор<input name="operator" maxlength="100" placeholder="Имя оператора"></label>
             <label class="field">Порог уверенности<input name="conf" type="number" min="0" max="1" step="0.05" value="0.25"></label>
-            <label class="field">Размер модели<input name="imgsz" type="number" min="64" max="2048" step="32" value="640"></label>
+            <label class="field">Размер входного кадра<input name="imgsz" type="number" min="64" max="2048" step="32" placeholder="Авто"></label>
             <button class="btn btn-primary full-width" type="submit">Запустить анализ выбранных файлов</button>
           </div>
         </form>
@@ -226,9 +240,9 @@ async function renderUpload() {
         </form>
       </div>
       <div class="card analysis-panel">
-        <h2>Анализ ИИ</h2><p>Задачи, последние детекции и быстрый переход к отчёту.</p>
+        <h2>Анализ ИИ</h2><p>Задачи, последние результаты и быстрый переход к отчёту.</p>
         <div id="analysis-jobs" class="progress-list">${analyses.slice(0, 8).map(jobMarkup).join("") || `<div class="empty-inline">Загруженных файлов пока нет.</div>`}</div>
-        <div class="section-title" style="margin-top:20px"><h2>Последние детекции</h2><button class="btn" data-nav="logs">Открыть логи</button></div>
+        <div class="section-title" style="margin-top:20px"><h2>Последние результаты</h2><button class="btn" data-nav="logs">Открыть логи</button></div>
         <div id="upload-detections" class="defect-list"><div class="loading">Загружаю…</div></div>
       </div>
     </div>`;
@@ -251,7 +265,7 @@ function jobMarkup(item) {
   const count = item.kind === "archive"
     ? `${item.frame_count || 0}/${item.source_file_count} фото обработано`
     : `${item.frame_count || 0} кадров`;
-  return `<div class="progress-item"><div style="min-width:0"><strong>${escapeHtml(item.source_name)}</strong><br><small>${count} · ${item.detection_count || 0} детекций ${item.error ? `· ${escapeHtml(item.error)}` : ""}</small></div><div style="display:flex;gap:6px;align-items:center">${statusBadge(item.status)}${report}${stop}</div></div>`;
+  return `<div class="progress-item"><div style="min-width:0"><strong>${escapeHtml(item.source_name)}</strong><br><small>${count} · ${analysisOutcome(item)} ${item.error ? `· ${escapeHtml(item.error)}` : ""}</small></div><div style="display:flex;gap:6px;align-items:center">${statusBadge(item.status)}${report}${stop}</div></div>`;
 }
 
 async function submitFiles(event) {
@@ -331,8 +345,10 @@ async function refreshUploadJobs(analyses) {
 async function refreshUploadDetections() {
   const container = document.querySelector("#upload-detections");
   if (!container) return;
-  const detections = await api("/api/detections/recent");
-  container.innerHTML = detections.length ? detections.map(defectCard).join("") : `<div class="empty-inline">Детекции появятся после завершения анализа.</div>`;
+  const classifications = await api("/api/classifications/recent");
+  const frames = classifications.length ? classifications : await api("/api/detections/recent");
+  if (!container.isConnected) return;
+  container.innerHTML = frames.length ? frames.map(defectCard).join("") : `<div class="empty-inline">Результаты появятся после завершения анализа.</div>`;
 }
 
 async function stopAnalysis(id) {
@@ -347,7 +363,7 @@ async function renderReports() {
   const reports = await api("/api/reports");
   if (view !== state.view) return;
   content.innerHTML = `
-    ${heading("Отчёты", "Сохранённые инспекции: подробные детекции, статус проверки и экспорт PDF.",
+    ${heading("Отчёты", "Сводки по типам мусора и результаты инспекций. Доступен экспорт PDF и JSON.",
       `<button class="btn" data-nav="logs">К анализам →</button>`)}
     <div class="filter-row"><input id="report-search" type="search" placeholder="Поиск по файлу, отчёту или участку"><select id="report-status"><option value="">Все статусы</option><option value="completed">Завершён</option></select></div>
     <div id="report-list" class="report-list">${reports.length ? reports.map(reportCard).join("") : `<div class="card empty-state">Отчётов пока нет.<br>Завершите анализ и нажмите «Создать отчёт».</div>`}</div>`;
@@ -356,10 +372,11 @@ async function renderReports() {
 }
 
 function reportCard(item) {
+  const waste = item.model_task === "classify";
   return `<article class="card report-card" data-report-card data-search="${escapeHtml(`${item.report_number} ${item.source_name} ${item.zone}`.toLowerCase())}">
-    <div><div class="report-card-title">${escapeHtml(item.source_name)}</div><div class="report-card-meta">${escapeHtml(item.report_number)} · ${formatDate(item.report_created_at)}</div></div>
+    <div><div class="report-card-title">${escapeHtml(item.source_name)}</div><div class="report-card-meta">${escapeHtml(item.report_number)} · ${formatDate(item.report_created_at)}${waste ? " · Типы мусора" : ""}</div></div>
     <div class="report-metric"><span>Участок</span><strong>${escapeHtml(item.zone)}</strong></div>
-    <div class="report-metric"><span>Детекции</span><strong>${item.detection_count}</strong></div>
+    <div class="report-metric"><span>${waste ? "Кадров с типом мусора" : "Детекции"}</span><strong>${waste ? item.classified_frame_count : item.detection_count}</strong></div>
     <div class="report-metric"><span>Оператор</span><strong>${escapeHtml(item.operator)}</strong></div>
     <div><button class="btn btn-primary" data-open-report="${escapeHtml(item.report_id)}">Открыть</button></div>
   </article>`;
@@ -384,7 +401,16 @@ async function showReport(reportId) {
 }
 
 function reportDetailMarkup(report) {
-  const title = `Инспекция ${escapeHtml(report.zone || report.source_name)}`;
+  const waste = report.model_task === "classify";
+  const title = `${waste ? "Типы мусора ·" : "Инспекция"} ${escapeHtml(report.zone || report.source_name)}`;
+  const video = ["video", "stream", "drive"].includes(report.kind);
+  const header = `
+    <div class="detail-header"><div><button class="btn" data-nav="reports">← Назад к отчётам</button><div class="page-heading" style="margin:15px 0 0">${heading(title, `${escapeHtml(report.report_number)} · Создан ${formatDate(report.report_created_at)}`)}</div></div>
+      <div class="detail-actions">${video && !waste ? `<a class="btn" href="/api/analyses/${encodeURIComponent(report.id)}/video">⇩ Видео с разметкой</a>` : ""}
+        <a class="btn" href="/api/reports/${encodeURIComponent(report.report_id)}/export.json">⇩ Экспорт JSON</a><a class="btn btn-primary" href="/api/reports/${encodeURIComponent(report.report_id)}/pdf">⇩ Скачать PDF</a><button class="btn" data-print>Печать</button></div>
+    </div>`;
+  if (waste) return `${header}${wasteDetailMarkup(report, video)}`;
+
   const seenFrames = new Set();
   const tableRows = report.detections.map((item, index) => `
     <tr><td class="mono">#${String(index + 1).padStart(2, "0")}</td>
@@ -401,11 +427,7 @@ function reportDetailMarkup(report) {
     seenFrames.add(item.image_rel);
     return true;
   });
-  return `
-    <div class="detail-header"><div><button class="btn" data-nav="reports">← Назад к отчётам</button><div class="page-heading" style="margin:15px 0 0">${heading(title, `${escapeHtml(report.report_number)} · Создан ${formatDate(report.report_created_at)}`)}</div></div>
-      <div class="detail-actions">${["video", "stream", "drive"].includes(report.kind) ? `<a class="btn" href="/api/analyses/${encodeURIComponent(report.id)}/video">⇩ Видео с разметкой</a>` : ""}
-        <a class="btn" href="/api/reports/${encodeURIComponent(report.report_id)}/export.json">⇩ Экспорт JSON</a><a class="btn btn-primary" href="/api/reports/${encodeURIComponent(report.report_id)}/pdf">⇩ Скачать PDF</a><button class="btn" data-print>Печать</button></div>
-    </div>
+  return `${header}
     <div class="stats-grid">
       <div class="card stat-card"><div class="stat-label">Участок инспекции</div><div class="stat-value" style="font-size:17px">${escapeHtml(report.zone)}</div><div class="stat-foot">${escapeHtml(report.source_name)}</div></div>
       <div class="card stat-card"><div class="stat-label">Количество детекций</div><div class="stat-value">${report.detection_count}</div><div class="stat-foot">${report.detection_frame_count} кадров с объектами</div></div>
@@ -420,13 +442,66 @@ function reportDetailMarkup(report) {
     </div>`;
 }
 
+function wasteDetailMarkup(report, video) {
+  const summary = report.waste_summary;
+  const frames = report.classifications;
+  let mediaLabel = "Фотографии";
+  if (report.kind === "archive") mediaLabel = `Из ${report.source_file_count} фото в архиве`;
+  else if (video) mediaLabel = `Выборочные кадры${report.duration_seconds ? ` · ${duration(report.duration_seconds)}` : ""}`;
+  const frameByIndex = new Map(frames.map(frame => [frame.frame_index, frame]));
+  const examples = summary.types.map(type => frameByIndex.get(type.example_frame_index));
+  if (summary.uncertain_example_frame_index !== null) examples.push(frameByIndex.get(summary.uncertain_example_frame_index));
+  const exampleNote = summary.uncertain_frames ? "По одному кадру на тип и пример ниже порога" : "По одному кадру на тип";
+  const frameCaption = frame => `${escapeHtml(frame.source_file || report.source_name)} · кадр ${frame.frame_index}${video ? ` · ${frame.time_seconds.toFixed(1)} с` : ""}`;
+  const summaryRows = summary.types.map(type => `<tr>
+    <td><strong>${escapeHtml(type.class_label)}</strong></td><td>${type.frame_count}</td>
+    <td><div class="waste-share">${percentage(type.frame_share)}<div class="bar-track" aria-hidden="true"><div class="bar-fill" style="width:${type.frame_share * 100}%"></div></div></div></td>
+    <td>${percentage(type.mean_confidence)}</td></tr>`).join("");
+  const exampleCards = examples.map(frame => {
+    const url = fileUrl(report.id, frame.image_rel);
+    const label = frame.meets_threshold ? `${escapeHtml(frame.class_label)} · ${percentage(frame.confidence)}` : "Тип не определён";
+    return `<button type="button" class="image-tile waste-example" data-preview="${url}" data-waste-frame="${frame.frame_index}">
+      <img loading="lazy" src="${url}" alt=""><span class="image-tile-info"><strong>${label}</strong>${frameCaption(frame)}</span></button>`;
+  }).join("");
+  const frameRows = frames.map(frame => {
+    const [main, ...alternatives] = frame.predictions;
+    const label = `${escapeHtml(main.class_label)} · ${percentage(main.confidence)}`;
+    const previewLabel = frame.regions?.length ? `Разметка (${frame.regions.length})` : "Открыть кадр";
+    return `<tr><td>${frameCaption(frame)}</td>
+      <td>${frame.meets_threshold ? `<strong>${label}</strong>` : `<span class="badge badge-amber">Ниже порога</span><div class="report-card-meta">${label}</div>`}</td>
+      <td>${alternatives.map(candidate => `<div>${escapeHtml(candidate.class_label)} · ${percentage(candidate.confidence)}</div>`).join("") || "—"}</td>
+      <td><button type="button" class="btn" data-preview="${fileUrl(report.id, frame.image_rel)}" data-waste-frame="${frame.frame_index}">${previewLabel}</button></td></tr>`;
+  }).join("");
+  return `
+    <div class="stats-grid">
+      <div class="card stat-card"><div class="stat-label">Типов в сводке</div><div class="stat-value">${summary.types.length}</div><div class="stat-foot">${escapeHtml(report.model_name || "YOLO")}</div></div>
+      <div class="card stat-card"><div class="stat-label">Обработано</div><div class="stat-value">${summary.total_frames}</div><div class="stat-foot">${mediaLabel}</div></div>
+      <div class="card stat-card"><div class="stat-label">Кадров с типом</div><div class="stat-value">${summary.classified_frames}</div><div class="stat-foot">Уверенность от ${percentage(report.confidence)}</div></div>
+      <div class="card stat-card"><div class="stat-label">Ниже порога</div><div class="stat-value">${summary.uncertain_frames}</div><div class="stat-foot">Кадры для ручной проверки</div></div>
+    </div>
+    <section class="card card-pad">
+      <div class="section-title"><h2>Сводка по типам мусора</h2></div>
+      <p class="waste-report-copy">Источник: ${escapeHtml(report.source_name)} · Участок: ${escapeHtml(report.zone)} · Оператор: ${escapeHtml(report.operator)}</p>
+      ${summary.types.length ? `<div class="table-wrap"><table><thead><tr><th>Тип мусора</th><th>Кадров</th><th>Доля всех кадров</th><th>Средняя уверенность</th></tr></thead><tbody>${summaryRows}</tbody></table></div>` : `<div class="empty-inline">Ни один основной вариант не достиг порога уверенности.</div>`}
+      <p class="waste-report-copy">${escapeHtml(summary.note)}</p>
+      <p class="waste-report-copy">${report.region_model_name
+        ? `Модель разметки: ${escapeHtml(report.region_model_name)} · Кадров с разметкой: ${summary.annotated_frames} · Областей: ${summary.region_count}. Цифры на изображении соответствуют подписям в просмотре кадра.`
+        : "Этот анализ выполнен без модели разметки. Чтобы получить контуры, запустите новый анализ исходных файлов."}</p>
+    </section>
+    ${examples.length ? `<section class="card card-pad waste-report-section"><div class="section-title"><h2>Примеры кадров</h2><small>${exampleNote}</small></div><div class="image-grid">${exampleCards}</div></section>` : ""}
+    ${frames.length ? `<details class="card card-pad waste-report-section" ${frames.length <= 12 ? "open" : ""}>
+      <summary>Результаты по кадрам (${frames.length})</summary>
+      <div class="table-wrap"><table><thead><tr><th>Фото / кадр</th><th>Основной вариант</th><th>Другие варианты модели</th><th>Изображение</th></tr></thead><tbody>${frameRows}</tbody></table></div>
+    </details>` : ""}`;
+}
+
 function fileUrl(analysisId, relativePath) {
   return `/files/${encodeURIComponent(analysisId)}/${String(relativePath).split("/").map(encodeURIComponent).join("/")}`;
 }
 
 function defectCard(item) {
   return `<div class="defect-card"><img class="defect-thumb" loading="lazy" src="${fileUrl(item.analysis_id, item.image_rel)}" alt="">
-    <div><div class="defect-name">${escapeHtml(item.class_name)}</div><div class="defect-meta">${escapeHtml(item.source_name)}<br>Кадр ${item.frame_index} · ${(item.confidence*100).toFixed(1)}%</div></div>
+    <div><div class="defect-name">${escapeHtml(item.class_label || item.class_name)}</div><div class="defect-meta">${escapeHtml(item.source_name)}<br>Кадр ${item.frame_index} · ${percentage(item.confidence)}</div></div>
     <span class="badge ${item.confidence >= .75 ? "badge-red" : item.confidence >= .45 ? "badge-amber" : "badge-blue"}">${item.confidence >= .75 ? "ВЫСОКАЯ" : item.confidence >= .45 ? "СРЕДНЯЯ" : "НИЗКАЯ"}</span>
   </div>`;
 }
@@ -443,16 +518,27 @@ function bindDetailActions(report) {
       } catch (error) { toast(error.message, "error"); }
     });
   });
+  const frames = new Map((report.classifications || []).map(frame => [String(frame.frame_index), frame]));
   content.querySelectorAll("[data-preview]").forEach(element => {
-    element.addEventListener("click", () => showImage(element.dataset.preview));
+    element.addEventListener("click", () => showImage(element.dataset.preview, frames.get(element.dataset.wasteFrame)));
   });
   content.querySelector("[data-print]")?.addEventListener("click", () => window.print());
 }
 
-function showImage(src) {
+function regionLegend(frame) {
+  if (!frame) return "";
+  if (frame.regions == null) return `<p class="waste-report-copy">Этот кадр сохранён без разметки.</p>`;
+  if (!frame.regions.length) return `<p class="waste-report-copy">Модель разметки не выделила области мусора на этом кадре.</p>`;
+  return `<section class="region-legend"><h3>Типы мусора в выделенных областях</h3><ol>
+    ${frame.regions.map(region => `<li><strong>${escapeHtml(region.class_label)} · ${percentage(region.confidence)}</strong>${region.meets_threshold ? "" : ' <span class="badge badge-amber">Ниже порога</span>'}
+      <small>Уверенность разметки: ${percentage(region.localization_confidence)}</small></li>`).join("")}
+    </ol></section>`;
+}
+
+function showImage(src, frame) {
   const modal = document.createElement("div");
   modal.className = "modal-backdrop";
-  modal.innerHTML = `<div class="modal-card"><img src="${escapeHtml(src)}" alt="Кадр с результатом детекции"><div style="padding:8px;text-align:right"><button class="btn" data-close>Закрыть</button></div></div>`;
+  modal.innerHTML = `<div class="modal-card"><img src="${escapeHtml(src)}" alt="${frame?.regions?.length ? "Кадр с пронумерованными областями мусора" : "Кадр анализа"}">${regionLegend(frame)}<div style="padding:8px;text-align:right"><button class="btn" data-close>Закрыть</button></div></div>`;
   modal.addEventListener("click", event => { if (event.target === modal || event.target.closest("[data-close]")) modal.remove(); });
   document.body.append(modal);
 }
@@ -461,7 +547,7 @@ async function renderLogs(analyses) {
   if (!content.querySelector("#event-log")) {
     state.logAnalyses = [];
     content.innerHTML = `
-    ${heading("Логи обнаружения", "Состояние задач, число обработанных кадров и результаты модели.")}
+    ${heading("Логи анализа", "Состояние задач, число обработанных кадров и результаты модели.")}
     <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Загрузить медиа</button></div>
       <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
       <div id="analysis-table"><div class="loading">Загружаю…</div></div>
@@ -575,32 +661,19 @@ document.addEventListener("click", async event => {
   }
   const stop = event.target.closest("[data-stop]");
   if (stop) return stopAnalysis(stop.dataset.stop);
-  const create = event.target.closest("[data-create-report]");
+  const create = event.target.closest("[data-create-report], [data-details]");
   if (create) {
     const view = state.view;
+    const analysisId = create.dataset.createReport || create.dataset.details;
     try {
-      await api(`/api/analyses/${encodeURIComponent(create.dataset.createReport)}/report`, { method: "POST" });
-      toast("Отчёт создан.");
-      if (view !== state.view) return;
-      if (state.page === "reports") await renderReports();
-      else if (state.page === "upload") await refreshUploadJobs();
-      else if (state.page === "logs") await renderLogs();
-      else await renderStatistics();
+      const report = await api(`/api/analyses/${encodeURIComponent(analysisId)}/report`, { method: "POST" });
+      if (view === state.view) await showReport(report.report_id);
     } catch (error) { toast(error.message, "error"); }
     return;
   }
   const open = event.target.closest("[data-open-report]");
   if (open) {
     try { await showReport(open.dataset.openReport); } catch (error) { toast(error.message, "error"); }
-    return;
-  }
-  const details = event.target.closest("[data-details]");
-  if (details) {
-    const view = state.view;
-    try {
-      const report = await api(`/api/analyses/${encodeURIComponent(details.dataset.details)}/report`, { method: "POST" });
-      if (view === state.view) await showReport(report.report_id);
-    } catch (error) { toast(error.message, "error"); }
   }
 });
 

@@ -17,6 +17,7 @@ const yauzl = require("yauzl");
 const { loadAccounts } = require("./auth_config");
 const { insertRows, loadDatabaseSettings, openDatabase } = require("./db");
 const { createLandfillApi } = require("./landfill_routes");
+const { buildWasteReport, drawWasteReport, wasteTypeLabel } = require("./waste_reports");
 const {
   CadastreInputError,
   geometryBounds,
@@ -30,7 +31,11 @@ const DATA_DIR = path.resolve(process.env.INSPECTION_DATA_DIR || path.join(ROOT,
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const RESULT_DIR = path.join(DATA_DIR, "results");
 const DB_PATH = path.join(DATA_DIR, "inspection.sqlite3");
-const MODEL_PATH = path.resolve(process.env.YOLO_MODEL_PATH || "C:\\Users\\sasak\\Desktop\\best.pt");
+const MODEL_PATH = path.resolve(process.env.YOLO_MODEL_PATH || path.join(ROOT, "models", "type_cls_v2", "best.pt"));
+const DEFAULT_SEGMENT_MODEL = path.join(ROOT, "models", "detector_strong", "best.pt");
+const SEGMENT_MODEL_PATH = process.env.YOLO_SEGMENT_MODEL_PATH
+  ? path.resolve(process.env.YOLO_SEGMENT_MODEL_PATH)
+  : (fs.existsSync(DEFAULT_SEGMENT_MODEL) ? DEFAULT_SEGMENT_MODEL : null);
 const WORKER_PATH = path.join(ROOT, "yolo_worker.py");
 const PYTHON = process.env.PYTHON_EXECUTABLE || (process.platform === "win32" ? "py" : "python3");
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"]);
@@ -272,8 +277,8 @@ function parseNumber(form, key, fallback, integer = false) {
 
 function validateSettings(form) {
   const conf = parseNumber(form, "conf", 0.25);
-  const imgsz = parseNumber(form, "imgsz", 640, true);
-  if (conf < 0 || conf > 1 || imgsz < 64 || imgsz > 2048) {
+  const imgsz = form.imgsz ? parseNumber(form, "imgsz", 640, true) : null;
+  if (conf < 0 || conf > 1 || (imgsz !== null && (imgsz < 64 || imgsz > 2048))) {
     throw new Error("Confidence должен быть 0–1, imgsz — 64–2048.");
   }
   return {
@@ -291,6 +296,7 @@ async function parseMultipart(request, destination, { maxFiles = 20, maxFileByte
     try {
       parser = Busboy({
         headers: request.headers,
+        defParamCharset: "utf8",
         limits: { fileSize: maxFileBytes, files: maxFiles, fields: 20, parts: maxFiles + 21 },
       });
     } catch (error) {
@@ -330,7 +336,8 @@ async function parseMultipart(request, destination, { maxFiles = 20, maxFileByte
         reject(error);
       }
     });
-    request.pipe(parser);
+    if (request.destroyed) aborted();
+    else request.pipe(parser);
   });
 }
 
@@ -349,7 +356,7 @@ function extractPhotoArchive(archivePath, destination) {
       settled = true;
       reject(error);
     };
-    yauzl.open(archivePath, { lazyEntries: true, autoClose: false }, (openError, zip) => {
+    yauzl.open(archivePath, { lazyEntries: true }, (openError, zip) => {
       if (openError) return fail(new Error(`Не удалось прочитать ZIP-архив: ${openError.message}`));
       const entries = [];
       zip.on("error", error => fail(new Error(`Не удалось распаковать ZIP: ${error.message}`)));
@@ -442,7 +449,10 @@ function extractPhotoArchive(archivePath, destination) {
                 }, entryReject);
             });
           }))
-          .then(() => zip.readEntry(), fail);
+          .then(() => zip.readEntry(), error => {
+            zip.close();
+            fail(error);
+          });
       });
       zip.readEntry();
     });
@@ -619,7 +629,7 @@ function getWorkerProcess() {
   if (workerProcess && !workerProcess.killed) return workerProcess;
   const useLauncher = process.platform === "win32" && /^py(?:\.exe)?$/i.test(path.basename(PYTHON));
   const args = [...(useLauncher ? ["-3"] : []), WORKER_PATH];
-  const env = { ...process.env };
+  const env = { ...process.env, PYTHONIOENCODING: "utf-8" };
   delete env.DATABASE_URL;
   const child = spawn(PYTHON, args, { cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   workerProcess = child;
@@ -713,6 +723,8 @@ function processJob(job) {
     let frameCount = 0;
     let detectionCount = 0;
     let detectionFrameCount = 0;
+    let classifiedFrameCount = 0;
+    let modelTask = "detect";
     let durationSeconds = 0;
     let workerError = null;
     let stderr = "";
@@ -734,12 +746,14 @@ function processJob(job) {
             return;
           }
           await tx.run(`UPDATE analyses SET status='completed',frame_count=?,detection_count=?,
-            detection_frame_count=?,duration_seconds=?,output_rel=? WHERE id=?`,
-          frameCount, detectionCount, detectionFrameCount, durationSeconds, job.id, job.id);
+            detection_frame_count=?,classified_frame_count=?,duration_seconds=?,output_rel=? WHERE id=?`,
+          frameCount, detectionCount, detectionFrameCount, classifiedFrameCount, durationSeconds, job.id, job.id);
           if (stop?.cancelled) await logActivity(job.actor, "info", `Анализ остановлен: ${frameCount} кадров обработано`, job.id, tx);
           else {
             if (kind === "archive") await ensureReport(tx, job.id);
-            await logActivity(job.actor, "success", `Анализ завершён: ${job.sourceName}; кадров: ${frameCount}, детекций: ${detectionCount}`, job.id, tx);
+            const results = modelTask === "classify"
+              ? `кадров с типом мусора: ${classifiedFrameCount}` : `детекций: ${detectionCount}`;
+            await logActivity(job.actor, "success", `Анализ завершён: ${job.sourceName}; кадров: ${frameCount}, ${results}`, job.id, tx);
           }
         });
       } catch (error) {
@@ -789,6 +803,7 @@ function processJob(job) {
           source_root: workerSourceRoot,
           output_dir: outputDir,
           model_path: MODEL_PATH,
+          segment_model_path: SEGMENT_MODEL_PATH,
           kind,
           conf: job.conf,
           imgsz: job.imgsz,
@@ -807,6 +822,23 @@ function processJob(job) {
                 await complete(workerError ? 1 : 0);
               } else if (event.type === "error") {
                 workerError ||= event.error;
+              } else if (!workerError && event.type === "model") {
+                await db.run("UPDATE analyses SET model_task=?,model_name=?,region_model_name=? WHERE id=?",
+                  event.task, event.name, event.region_model_name ?? null, job.id);
+                modelTask = event.task;
+              } else if (!workerError && event.type === "classification") {
+                const [top] = event.predictions;
+                const nextClassifiedCount = classifiedFrameCount + Number(top.confidence >= job.conf);
+                await db.transaction(async tx => {
+                  await tx.run(`INSERT INTO classifications(analysis_id,frame_index,source_file,time_seconds,
+                    class_name,confidence,image_rel,predictions_json,regions_json) VALUES(?,?,?,?,?,?,?,?,?)`,
+                  job.id, event.frame_index, event.source_file, event.time_seconds, top.class_name, top.confidence,
+                  event.image_rel, JSON.stringify(event.predictions), event.regions == null ? null : JSON.stringify(event.regions));
+                  await tx.run("UPDATE analyses SET frame_count=?,classified_frame_count=? WHERE id=?",
+                    event.frame_count, nextClassifiedCount, job.id);
+                });
+                frameCount = event.frame_count;
+                classifiedFrameCount = nextClassifiedCount;
               } else if (!workerError && event.type === "progress") {
                 await db.run("UPDATE analyses SET frame_count=? WHERE id=?", event.frame_count, job.id);
                 frameCount = event.frame_count;
@@ -861,6 +893,10 @@ function processJob(job) {
 
 async function collectAnalysis(row) {
   if (!row) return null;
+  if (row.model_task === "classify") {
+    const classifications = await db.all("SELECT * FROM classifications WHERE analysis_id=? ORDER BY frame_index", row.id);
+    return { ...row, detections: [], ...buildWasteReport(classifications, row.confidence) };
+  }
   const detections = await db.all("SELECT * FROM detections WHERE analysis_id=? ORDER BY frame_index,id", row.id);
   return {
     ...row,
@@ -882,25 +918,33 @@ function analysisListSql(limit = 200) {
 async function totalsDashboard() {
   const start = new Date();
   start.setUTCDate(start.getUTCDate() - 6);
-  const [totals, recent, classes, daily] = await Promise.all([
+  const [totals, recent, classes, wasteTypes, daily] = await Promise.all([
     db.get(`SELECT COUNT(*) analyses,
     SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed,
     SUM(CASE WHEN status IN ('processing','stopping') THEN 1 ELSE 0 END) processing,
     SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed,
-    COALESCE(SUM(detection_count),0) detections,COALESCE(SUM(frame_count),0) frames
+    COALESCE(SUM(detection_count),0) detections,COALESCE(SUM(frame_count),0) frames,
+    SUM(CASE WHEN model_task='classify' THEN 1 ELSE 0 END) waste_analyses,
+    SUM(CASE WHEN status='completed' THEN classified_frame_count ELSE 0 END) classified_frames
     FROM analyses`),
     db.all(`SELECT a.*,r.id report_id FROM analyses a
     LEFT JOIN reports r ON r.analysis_id=a.id ORDER BY a.created_at DESC LIMIT 8`),
     db.all(`SELECT d.class_name,COUNT(*) count FROM detections d
     JOIN analyses a ON a.id=d.analysis_id WHERE a.status='completed'
-    GROUP BY d.class_name ORDER BY count DESC LIMIT 8`),
-    db.all(`SELECT substr(created_at,1,10) AS day,COALESCE(SUM(detection_count),0) AS count
+      GROUP BY d.class_name ORDER BY count DESC LIMIT 8`),
+    db.all(`SELECT c.class_name,COUNT(*) count FROM classifications c
+      JOIN analyses a ON a.id=c.analysis_id
+      WHERE a.status='completed' AND c.confidence>=a.confidence
+      GROUP BY c.class_name ORDER BY count DESC, c.class_name LIMIT 8`),
+    db.all(`SELECT substr(created_at,1,10) AS day,COALESCE(SUM(detection_count),0) AS count,
+      SUM(classified_frame_count) classified_frames
       FROM analyses WHERE status='completed' AND created_at>=?
       GROUP BY day ORDER BY day`, start.toISOString().slice(0, 10)),
   ]);
   return {
     totals: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value || 0])),
     recent, classes, daily,
+    waste_types: wasteTypes.map(type => ({ ...type, class_label: wasteTypeLabel(type.class_name) })),
   };
 }
 
@@ -946,9 +990,15 @@ function makePdf(report, response) {
   doc.font(fontPath).fillColor("#172236");
   const left = 34;
   const pageWidth = 774;
-  doc.fontSize(18).text("Отчёт об инспекции", { align: "center" });
+  const classification = report.model_task === "classify";
+  doc.fontSize(18).text(classification ? "Отчёт по типам мусора" : "Отчёт об инспекции", { align: "center" });
   doc.moveDown(0.7).fontSize(9).text(`${report.source_name} · ${report.report_number}`);
   doc.text(`Дата: ${report.report_created_at} · Участок: ${report.zone} · Оператор: ${report.operator}`);
+  if (classification) {
+    drawWasteReport(doc, report, path.resolve(RESULT_DIR, report.id));
+    doc.end();
+    return;
+  }
   doc.text(`Обработано кадров: ${report.frame_count} · Детекций: ${report.detection_count} · Кадров с объектами: ${report.detection_frame_count}`);
   doc.moveDown(0.8);
 
@@ -1368,46 +1418,49 @@ async function handleRequest(request, response) {
     return;
   }
   if (method === "POST" && pathname === "/api/analyses") {
-    const batchDirectory = path.join(os.tmpdir(), `inspection-upload-${crypto.randomUUID()}`);
-    let upload;
+    const batchDirectory = await fsp.mkdtemp(path.join(UPLOAD_DIR, ".incoming-"));
+    const batch = [];
+    let committed = false;
     try {
-      upload = await parseMultipart(request, batchDirectory);
+      const upload = await parseMultipart(request, batchDirectory, { maxFiles: Infinity, maxFileBytes: Infinity });
       if (!upload.files.length) throw new Error("Выберите хотя бы одно фото или видео.");
       const settings = validateSettings(upload.fields);
-      const pending = [];
       for (const file of upload.files) {
         const extension = path.extname(file.filename).toLowerCase();
         if (!ALLOWED_EXTENSIONS.has(extension)) throw new Error(`Неподдерживаемый тип файла: ${file.filename}`);
         const id = crypto.randomUUID().replaceAll("-", "");
         const folder = path.join(UPLOAD_DIR, id);
-        await fsp.mkdir(folder, { recursive: true });
         const sourcePath = path.join(folder, file.filename);
+        const isArchive = ARCHIVE_EXTENSIONS.has(extension);
+        const job = {
+          id, sourceName: file.filename, actor, conf: settings.conf, imgsz: settings.imgsz,
+          kind: isArchive ? "archive" : IMAGE_EXTENSIONS.has(extension) ? "image" : "video",
+          source: isArchive ? path.join(folder, "extracted") : sourcePath,
+          sourceFileCount: 1,
+        };
+        await fsp.mkdir(folder);
+        batch.push(job);
         await moveFile(file.path, sourcePath);
-        let kind;
-        let source = sourcePath;
-        let sourceFileCount = 1;
-        if (ARCHIVE_EXTENSIONS.has(extension)) {
-          kind = "archive";
-          source = path.join(folder, "extracted");
-          sourceFileCount = await extractPhotoArchive(sourcePath, source);
-        } else kind = IMAGE_EXTENSIONS.has(extension) ? "image" : "video";
-        await db.transaction(async tx => {
-          await insertAnalysis(tx, {
-            id, sourceName: file.filename, kind, conf: settings.conf, operator: settings.operator,
-            zone: settings.zone, actor, sourceFileCount,
-          });
-          await logActivity(actor, "info", kind === "archive"
-            ? `Запущен анализ ${sourceFileCount} фотографий из архива ${file.filename}`
-            : `Запущен анализ файла ${file.filename}`, id, tx);
-        });
-        enqueueJob({
-          id, sourceName: file.filename, kind, source, conf: settings.conf, imgsz: settings.imgsz,
-          actor,
-        });
-        pending.push({ id, source_name: file.filename, status: "processing", kind, source_file_count: sourceFileCount });
+        if (isArchive) job.sourceFileCount = await extractPhotoArchive(sourcePath, job.source);
       }
-      jsonResponse(response, 202, { analyses: pending });
+      await db.transaction(async tx => {
+        for (const job of batch) {
+          await insertAnalysis(tx, { ...job, operator: settings.operator, zone: settings.zone });
+          await logActivity(actor, "info", job.kind === "archive"
+            ? `Запущен анализ ${job.sourceFileCount} фотографий из архива ${job.sourceName}`
+            : `Запущен анализ файла ${job.sourceName}`, job.id, tx);
+        }
+      });
+      committed = true;
+      for (const job of batch) enqueueJob(job);
+      jsonResponse(response, 202, { analyses: batch.map(job => ({
+        id: job.id, source_name: job.sourceName, status: "processing", kind: job.kind,
+        source_file_count: job.sourceFileCount,
+      })) });
     } catch (error) {
+      if (!committed) {
+        for (const { id } of batch) await fsp.rm(path.join(UPLOAD_DIR, id), { recursive: true, force: true });
+      }
       if (error.databaseError) throw error;
       jsonResponse(response, error.message.includes("слишком большой") ? 413 : 400, { error: error.message });
     } finally {
@@ -1497,6 +1550,17 @@ async function handleRequest(request, response) {
       ? await db.all(`${selectActivity} WHERE l.actor_username IS NULL ORDER BY l.id DESC LIMIT 300`)
       : await db.all(`${selectActivity} WHERE l.actor_username = ? ORDER BY l.id DESC LIMIT 300`, actor);
     jsonResponse(response, 200, rows);
+    return;
+  }
+  if (method === "GET" && pathname === "/api/classifications/recent") {
+    const rows = await db.all(`WITH recent_analyses AS (
+        SELECT id,source_name,created_at,confidence FROM analyses
+        WHERE status='completed' AND model_task='classify' AND classified_frame_count>0
+        ORDER BY created_at DESC LIMIT 4
+      ) SELECT c.analysis_id,a.source_name,c.frame_index,c.image_rel,c.class_name,c.confidence
+        FROM recent_analyses a JOIN classifications c ON c.analysis_id=a.id
+        WHERE c.confidence>=a.confidence ORDER BY a.created_at DESC,c.frame_index DESC LIMIT 8`);
+    jsonResponse(response, 200, rows.map(frame => ({ ...frame, class_label: wasteTypeLabel(frame.class_name) })));
     return;
   }
   if (method === "GET" && pathname === "/api/admin/logs") {

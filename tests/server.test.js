@@ -88,7 +88,7 @@ before(async () => {
       const destination = await openDatabase(testDbSettings);
       try {
         assert.deepEqual(await migrateSnapshot(snapshot, destination), {
-          analyses: 1, detections: 1, activity_logs: 105, reports: 1, cadastre_layers: 1, cadastre_parcels: 1,
+          analyses: 1, detections: 1, classifications: 0, activity_logs: 105, reports: 1, cadastre_layers: 1, cadastre_parcels: 1,
           landfills: 0, landfill_surveys: 0, landfill_events: 0,
         });
         await assert.rejects(migrateSnapshot(snapshot, destination), /not empty/);
@@ -312,9 +312,9 @@ test("imports a cadastre layer, searches it and intersects a contour", async () 
 
 test("exposes dashboard, analysis, log and report APIs", async () => {
   const dashboard = await fetchAuthorized(`${baseUrl}/api/dashboard`).then(response => response.json());
-  assert.deepEqual(Object.keys(dashboard).sort(), ["classes", "daily", "recent", "totals"]);
+  assert.deepEqual(Object.keys(dashboard).sort(), ["classes", "daily", "recent", "totals", "waste_types"]);
   assert.equal(dashboard.totals.analyses, 0);
-  for (const endpoint of ["/api/analyses", "/api/detections/recent", "/api/reports"]) {
+  for (const endpoint of ["/api/analyses", "/api/classifications/recent", "/api/detections/recent", "/api/reports"]) {
     const response = await fetchAuthorized(`${baseUrl}${endpoint}`);
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), []);
@@ -399,6 +399,7 @@ test("attributes report creation and review edits to the current account, once p
   assert.ok(firstReport.report_id);
   assert.equal(firstReport.report_id, secondReport.report_id);
   const exported = await fetchAuthorized(`${baseUrl}/api/reports/${firstReport.report_id}/export.json`).then(response => response.json());
+  assert.equal(exported.model_task, "detect");
   assert.equal(exported.detections[0].id, detectionId);
   assert.equal(exported.detections[0].review_status, "Проверена");
   const own = await fetchAuthorized(`${baseUrl}/api/logs`).then(response => response.json());
@@ -407,12 +408,63 @@ test("attributes report creation and review edits to the current account, once p
   assert.deepEqual(events.map(item => item.message), ["Создан отчёт по анализу sample.jpg", `Изменён статус детекции #${detectionId}: Проверена`]);
 });
 
+test("creates a waste report with one primary type per frame, alternatives and uncertain frames", async () => {
+  const id = crypto.randomUUID().replaceAll("-", "");
+  const database = await openDatabase(testDbSettings, path.join(dataDirectory, "inspection.sqlite3"));
+  try {
+    await database.transaction(async tx => {
+      await tx.run(`INSERT INTO analyses(id,source_name,kind,status,created_at,operator,zone,confidence,
+        frame_count,classified_frame_count,model_task,model_name,region_model_name) VALUES(?,'archive.zip','archive','completed',?,
+        'Оператор','Участок',0.5,4,3,'classify','type_cls_v2/best.pt','detector_strong/best.pt')`, id, new Date().toISOString());
+      const results = [["Tyres", 0.8], ["Tyres", 0.9], ["Wood", 0.5], ["Plastic", 0.28]];
+      for (const [index, [className, confidence]] of results.entries()) {
+        const predictions = [{ class_name: className, confidence }, { class_name: "Textile", confidence: 0.1 }];
+        const regions = index === 0 ? [{ number: 1, class_name: "Wood", confidence: 0.4, localization_confidence: 0.8,
+          box: [0.1, 0.2, 0.3, 0.4], mask_polygon: [[0.1, 0.2], [0.3, 0.2], [0.3, 0.4]] }] : [];
+        await tx.run(`INSERT INTO classifications(analysis_id,frame_index,source_file,time_seconds,class_name,
+          confidence,image_rel,predictions_json,regions_json) VALUES(?,?,?,0,?,?,?,?,?)`, id, index + 1,
+        `photo-${index + 1}.jpg`, className, confidence, `frame-${index + 1}.jpg`, JSON.stringify(predictions), JSON.stringify(regions));
+      }
+    });
+  } finally { await database.close(); }
+
+  const creation = await fetchAuthorized(`${baseUrl}/api/analyses/${id}/report`, { method: "POST" });
+  assert.equal(creation.status, 200);
+  const { report_id: reportId } = await creation.json();
+  const endpoint = `${baseUrl}/api/reports/${reportId}`;
+  const report = await fetchAuthorized(endpoint).then(response => response.json());
+  assert.equal(report.waste_summary.total_frames, 4);
+  assert.equal(report.waste_summary.classified_frames, 3);
+  assert.equal(report.waste_summary.uncertain_frames, 1);
+  assert.equal(report.waste_summary.annotated_frames, 1);
+  assert.equal(report.waste_summary.region_count, 1);
+  assert.equal(report.waste_summary.uncertain_example_frame_index, 4);
+  assert.deepEqual(report.waste_summary.types.map(type => [
+    type.class_label, type.frame_count, type.frame_share, type.example_frame_index,
+  ]), [["Шины", 2, 0.5, 1], ["Древесина", 1, 0.25, 3]]);
+  const [area] = report.classifications[0].regions;
+  assert.equal(area.class_label, "Древесина");
+  assert.equal(area.meets_threshold, false);
+  assert.equal(area.localization_confidence, 0.8);
+  assert.equal(area.mask_polygon.length, 3);
+  assert.deepEqual(report.classifications[1].regions, []);
+  assert.equal(report.classifications[3].meets_threshold, false);
+  assert.equal(report.classifications[3].predictions[1].class_label, "Текстиль");
+  assert.deepEqual(report.detections, []);
+  const exported = await fetchAuthorized(`${endpoint}/export.json`).then(response => response.json());
+  assert.deepEqual(exported, report);
+  const pdf = await fetchAuthorized(`${endpoint}/pdf`);
+  assert.equal(pdf.status, 200);
+  assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), "%PDF");
+});
+
 test("persists ordered YOLO worker events and attributes completion to the uploader", {
   skip: !process.env.TEST_YOLO_MODEL_PATH || !process.env.TEST_YOLO_IMAGE_PATH,
   timeout: 45000,
 }, async () => {
   const form = new FormData();
-  form.set("files", new Blob([await fs.readFile(process.env.TEST_YOLO_IMAGE_PATH)]), "synthetic.png");
+  const filename = "образец.jpg";
+  form.set("files", new Blob([await fs.readFile(process.env.TEST_YOLO_IMAGE_PATH)]), filename);
   form.set("conf", "0");
   form.set("operator", "Отображаемая подпись, не учётная запись");
   const submission = await fetchAuthorized(`${baseUrl}/api/analyses`, { method: "POST", body: form });
@@ -426,11 +478,31 @@ test("persists ordered YOLO worker events and attributes completion to the uploa
     await new Promise(resolve => setTimeout(resolve, 250));
   } while (Date.now() < deadline);
   assert.equal(analysis.status, "completed", analysis.error || stderr);
+  assert.equal(analysis.source_name, filename);
   assert.equal(analysis.frame_count, 1);
   assert.equal(analysis.detection_count, analysis.detections.length);
   const events = (await fetchAuthorized(`${baseUrl}/api/logs`).then(response => response.json()))
     .filter(row => row.analysis_id === id);
   assert.deepEqual(events.map(row => [row.level, row.actor_username]), [["success", "test-user"], ["info", "test-user"]]);
+  if (analysis.model_task === "classify") {
+    assert.equal(analysis.waste_summary.classified_frames, 1);
+    const [frame] = analysis.classifications;
+    assert.equal(frame.source_file, filename);
+    assert.ok(frame.predictions.length >= 1 && frame.predictions.length <= 5);
+    assert.equal(frame.class_name, frame.predictions[0].class_name);
+    if (analysis.region_model_name) {
+      assert.ok(Array.isArray(frame.regions));
+      assert.equal(analysis.waste_summary.region_count, frame.regions.length);
+    } else assert.equal(frame.regions, null);
+    const preview = await fetchAuthorized(`${baseUrl}/files/${id}/${frame.image_rel}`);
+    assert.equal(preview.status, 200);
+    assert.equal(preview.headers.get("content-type"), "image/jpeg");
+    const created = await fetchAuthorized(`${baseUrl}/api/analyses/${id}/report`, { method: "POST" });
+    const { report_id: reportId } = await created.json();
+    const pdf = await fetchAuthorized(`${baseUrl}/api/reports/${reportId}/pdf`);
+    assert.equal(pdf.status, 200);
+    assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), "%PDF");
+  }
 });
 
 test("rejects unsupported stream URLs without scheduling a YOLO job", async () => {
@@ -556,6 +628,30 @@ test("requires a media file for upload", async () => {
   const response = await fetchAuthorized(`${baseUrl}/api/analyses`, { method: "POST", body: form });
   assert.equal(response.status, 400);
   assert.match((await response.json()).error, /Выберите хотя бы одно фото или видео/);
+});
+
+test("does not queue a partial batch if an uploaded archive is invalid", async () => {
+  const form = new FormData();
+  form.append("files", new Blob(["photo fixture"]), "partial-batch.jpg");
+  form.append("files", new Blob(["broken archive"]), "broken.zip");
+  const response = await fetchAuthorized(`${baseUrl}/api/analyses`, { method: "POST", body: form });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /Не удалось прочитать ZIP-архив/);
+  const analyses = await fetchAuthorized(`${baseUrl}/api/analyses`).then(result => result.json());
+  assert.ok(!analyses.some(analysis => analysis.source_name === "partial-batch.jpg"));
+});
+
+test("queues all files in a media upload of more than 20 files", async () => {
+  const form = new FormData();
+  form.set("conf", "0.3");
+  const names = Array.from({ length: 25 }, (_, index) => `photo-${index + 1}.jpg`);
+  for (const name of names) form.append("files", new Blob([name]), name);
+  const response = await fetchAuthorized(`${baseUrl}/api/analyses`, { method: "POST", body: form });
+  const result = await response.json();
+  assert.equal(response.status, 202, JSON.stringify(result));
+  assert.deepEqual(result.analyses.map(analysis => analysis.source_name), names);
+  const last = result.analyses.at(-1);
+  assert.equal(await fs.readFile(path.join(dataDirectory, "uploads", last.id, last.source_name), "utf8"), names.at(-1));
 });
 
 test("auth-check returns 204 with a session and 401 without", async () => {
