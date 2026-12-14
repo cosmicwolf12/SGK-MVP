@@ -14,8 +14,11 @@
     "node": ">=22.13"
   },
   "dependencies": {
+    "@mapbox/point-geometry": "^1.1.0",
+    "@mapbox/vector-tile": "^3.0.0",
     "busboy": "^1.6.0",
     "leaflet": "^1.9.4",
+    "pbf": "^5.2.1",
     "pdfkit": "^0.17.2",
     "pg": "^8.23.1",
     "polygon-clipping": "^0.15.7",

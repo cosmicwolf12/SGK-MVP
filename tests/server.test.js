@@ -256,10 +256,13 @@ test("serves the existing website and frontend assets", async () => {
   assert.equal(cadastre.status, 200);
   assert.match(await cadastre.text(), /renderCadastreMap/);
 
-  for (const asset of ["leaflet.js", "leaflet.css", "images/marker-icon.png"]) {
+  for (const asset of ["leaflet.js", "leaflet.css", "images/marker-icon.png", "vector-tile.js", "point-geometry.js", "pbf.js"]) {
     const response = await fetchAuthorized(`${baseUrl}/static/vendor/${asset}`);
-    assert.equal(response.status, 200, `expected Leaflet asset ${asset}`);
+    assert.equal(response.status, 200, `expected map asset ${asset}`);
   }
+  const samara = await fetchAuthorized(`${baseUrl}/static/samara.js`);
+  assert.equal(samara.status, 200);
+  assert.match(samara.headers.get("content-type"), /javascript/);
 });
 
 test("imports a cadastre layer, searches it and intersects a contour", async () => {

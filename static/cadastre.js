@@ -1,6 +1,12 @@
 "use strict";
 
 const NUMBER_FORMAT = new Intl.NumberFormat("ru-RU");
+const SAMARA_PLACES = [
+  ["Самара", 53.195, 50.111], ["Вся область", 53.23, 50.7, 7],
+  ["Тольятти", 53.51, 49.416], ["Сызрань", 53.155, 48.472],
+  ["Кинель", 53.223, 50.65], ["Похвистнево", 53.651, 52.126],
+  ["Кошки", 54.202, 50.467], ["Большая Глушица", 52.387, 50.474],
+];
 const CRS_OPTIONS = [
   ["EPSG:4326", "WGS 84 (EPSG:4326) — GeoJSON и XML в градусах"],
   ["EPSG:32639", "UTM 39N (EPSG:32639) — Самарская обл."],
@@ -11,8 +17,10 @@ const CRS_OPTIONS = [
 function cadastralDetails(properties) {
   const rows = [
     ["Кадастровый номер", properties.cadastral_number],
+    ["Адрес", properties.address],
     ["Категория земель", properties.category],
     ["Вид использования", properties.vri],
+    ["Обновлено", properties.updated],
     ["Площадь по ЕГРН, м²", properties.declared_area ? NUMBER_FORMAT.format(properties.declared_area) : ""],
     ["Слой", properties.layer_name],
   ].filter(([, value]) => value);
@@ -45,12 +53,12 @@ function downloadJson(filename, payload) {
 
 async function renderCadastreMap() {
   content.innerHTML = `
-    ${heading("Кадастровая карта", "Кадастровые слои из файлов администрации (КПТ, GeoJSON) и пересечение контура свалки с участками.")}
+    ${heading("Кадастровая карта", "Участки Самарской области из ГИСОГД. Для расчёта пересечений загрузите КПТ или GeoJSON.")}
     <div class="card card-pad cadastre-card">
       <div class="cadastre-toolbar">
         <form id="cadastre-search-form" class="cadastre-search-row">
           <input id="cadastre-query" type="search" minlength="3" maxlength="100" required
-            placeholder="Кадастровый номер, например 63:32:0000000:9001" aria-label="Кадастровый номер">
+            placeholder="Кадастровый номер на экране или в загруженных слоях" aria-label="Кадастровый номер">
           <button id="cadastre-search-button" class="btn btn-primary" type="submit">Найти</button>
         </form>
         <div class="cadastre-actions">
@@ -62,12 +70,23 @@ async function renderCadastreMap() {
           <button id="contour-clear" class="btn" type="button" hidden>Сбросить</button>
         </div>
       </div>
-      <div id="cadastre-status" class="cadastre-status" role="status">Загрузите кадастровый слой (файл КПТ или GeoJSON), затем нарисуйте или загрузите контур свалки.</div>
+      <div class="cadastre-online">
+        <select id="samara-place" aria-label="Перейти к населённому пункту">
+          ${SAMARA_PLACES.map(([name], i) => `<option value="${i}">${name}</option>`).join("")}
+        </select>
+        <label><input id="samara-enabled" type="checkbox" checked> Участки ГИСОГД</label>
+        <label><input id="samara-numbers" type="checkbox" checked> Кадастровые номера</label>
+        <span id="samara-hint" role="status"></span>
+      </div>
+      <div id="cadastre-status" class="cadastre-status" role="status"></div>
       <div class="cadastre-layout">
         <div id="cadastre-map" class="cadastre-map" role="application" aria-label="Кадастровая карта"></div>
         <aside class="cadastre-sidebar">
-          <div class="cadastre-section">
-            <div class="cadastre-results-heading"><strong>Кадастровые слои</strong><span id="layer-count">0</span></div>
+          <div id="cadastre-object" class="cadastre-object">
+            <div class="empty-inline">Нажмите на участок, чтобы увидеть сведения.</div>
+          </div>
+          <details class="cadastre-section">
+            <summary class="cadastre-results-heading"><strong>Загрузить КПТ / GeoJSON</strong><span id="layer-count">0</span></summary>
             <form id="layer-form" class="layer-form">
               <input id="layer-name" type="text" maxlength="100" placeholder="Название слоя (необязательно)" aria-label="Название слоя">
               <select id="layer-crs" aria-label="Система координат файла">
@@ -77,17 +96,13 @@ async function renderCadastreMap() {
               <button id="layer-submit" class="btn btn-primary" type="submit">Загрузить слой</button>
             </form>
             <div id="layer-list" class="layer-list"></div>
-          </div>
-          <div id="cadastre-object" class="cadastre-object">
-            <div class="empty-inline">Нажмите на участок, чтобы увидеть сведения.</div>
-          </div>
+          </details>
         </aside>
       </div>
       <div id="contour-result" class="contour-result"></div>
       <div class="cadastre-attribution-note">
-        Кадастровые данные берутся только из загруженных файлов (официальная выгрузка администрации / Росреестра).
-        Площадь считается в метрической проекции UTM; для МСК нужны официальные параметры пересчёта.
-        Подложка — OpenStreetMap.
+        Онлайн-слой ГИСОГД служит для просмотра. Площадь пересечений рассчитывается в UTM по загруженным файлам.
+        Для МСК нужны официальные параметры пересчёта.
       </div>
     </div>`;
 
@@ -97,7 +112,8 @@ async function renderCadastreMap() {
     return;
   }
   const L = window.L;
-  const map = L.map(mapElement, { preferCanvas: true }).setView([53.52, 49.305], 12);
+  const [, startLat, startLon] = SAMARA_PLACES[0];
+  const map = L.map(mapElement, { preferCanvas: true }).setView([startLat, startLon], 17);
   state.cadastreMap = map;
   const osmBase = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -200,7 +216,7 @@ async function renderCadastreMap() {
   L.control.layers(
     { "Схема OSM": osmBase, "Спутник": satellite },
     { "Участки НСПД (онлайн)": nspdParcels, "OSM: землепользование и здания (справочно)": osmContext },
-    { collapsed: false },
+    { collapsed: true },
   ).addTo(map);
   map.on("moveend overlayadd", scheduleOsmContext);
 
@@ -221,9 +237,73 @@ async function renderCadastreMap() {
   let vertices = [];
   let draftLayer = null;
   let lastContour = null;
+  let samara = null;
+  const enabled = document.querySelector("#samara-enabled");
+  const numbers = document.querySelector("#samara-numbers");
+  const hint = document.querySelector("#samara-hint");
+  const initialObject = objectElement.innerHTML;
+  const clearOnline = () => {
+    samara?.select(null);
+    if (objectElement.dataset.online) {
+      delete objectElement.dataset.online;
+      objectElement.innerHTML = initialObject;
+    }
+  };
+  document.querySelector("#samara-place").addEventListener("change", event => {
+    const [, lat, lon, zoom = 17] = SAMARA_PLACES[event.target.value];
+    clearOnline();
+    if (!drawing) status.textContent = "";
+    map.setView([lat, lon], zoom);
+  });
+  import("./samara.js").then(({ samaraLayer }) => {
+    if (!mapElement.isConnected) return;
+    samara = samaraLayer(map, satellite, hint, numbers);
+    const toggle = () => {
+      numbers.disabled = !enabled.checked;
+      if (enabled.checked) samara.grid.addTo(map);
+      else {
+        clearOnline();
+        samara.grid.remove();
+      }
+    };
+    enabled.addEventListener("change", toggle);
+    toggle();
+  }).catch(() => {
+    enabled.checked = false;
+    enabled.disabled = numbers.disabled = true;
+    hint.textContent = "Не удалось подключить ГИСОГД. Доступны локальные слои.";
+  });
+  map.on("unload", () => {
+    window.clearTimeout(osmTimer);
+    window.clearTimeout(parcelTimer);
+    osmController?.abort();
+    parcelController?.abort();
+  });
 
   const showParcel = feature => {
+    clearOnline();
     objectElement.innerHTML = `<div class="cadastre-object-title">${escapeHtml(feature.properties.cadastral_number)}</div>${cadastralDetails(feature.properties)}`;
+  };
+  const showOnline = matches => {
+    clearOnline();
+    if (!matches.length) return;
+    objectElement.dataset.online = "true";
+    objectElement.replaceChildren();
+    const details = document.createElement("div");
+    const choose = index => {
+      const { properties } = matches[index];
+      samara.select(properties.cadastral_number);
+      details.innerHTML = cadastralDetails(properties);
+    };
+    if (matches.length > 1) {
+      const picker = document.createElement("select");
+      picker.setAttribute("aria-label", "Участки в этой точке");
+      matches.forEach(({ properties }) => picker.add(new Option(properties.cadastral_number)));
+      picker.onchange = () => choose(picker.selectedIndex);
+      objectElement.append(picker);
+    }
+    objectElement.append(details);
+    choose(0);
   };
   const makeParcelLayer = (collection, style) => L.geoJSON(collection, {
     style,
@@ -301,6 +381,7 @@ async function renderCadastreMap() {
 
   const refreshLayers = async () => {
     const layers = await api("/api/cadastre/layers");
+    if (!mapElement.isConnected) return;
     document.querySelector("#layer-count").textContent = String(layers.length);
     layerList.innerHTML = layers.length ? layers.map(layer => `
       <div class="layer-item">
@@ -358,9 +439,17 @@ async function renderCadastreMap() {
     const query = document.querySelector("#cadastre-query").value.trim();
     try {
       const collection = await api(`/api/cadastre/search?${new URLSearchParams({ query })}`);
+      if (!mapElement.isConnected) return;
       if (searchLayer) map.removeLayer(searchLayer);
       if (!collection.features.length) {
-        status.textContent = "В загруженных слоях такого номера нет.";
+        const matches = samara?.find({ number: query }) || [];
+        showOnline(matches);
+        if (matches.length) {
+          map.panTo(matches[0].center);
+          status.textContent = "Участок найден на карте ГИСОГД.";
+        } else {
+          status.textContent = "Номер не найден в загруженных слоях и на видимом участке карты. Поиск ГИСОГД работает в пределах экрана.";
+        }
         return;
       }
       searchLayer = makeParcelLayer(collection, { color: "#e24b39", weight: 3, fillColor: "#ffb34f", fillOpacity: 0.3 }).addTo(map);
@@ -469,7 +558,10 @@ async function renderCadastreMap() {
     status.textContent = "Щёлкайте по карте, чтобы поставить вершины контура (минимум 3), затем нажмите «Завершить».";
   });
   map.on("click", event => {
-    if (!drawing) return;
+    if (!drawing) {
+      if (samara && enabled.checked) showOnline(samara.find({ latlng: event.latlng }));
+      return;
+    }
     vertices.push([event.latlng.lng, event.latlng.lat]);
     if (draftLayer) map.removeLayer(draftLayer);
     draftLayer = L.polygon(vertices.map(([lon, lat]) => [lat, lon]), {
@@ -505,5 +597,5 @@ async function renderCadastreMap() {
   });
 
   await refreshLayers();
-  scheduleParcels();
+  if (mapElement.isConnected) scheduleParcels();
 }

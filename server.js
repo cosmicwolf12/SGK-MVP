@@ -1296,8 +1296,17 @@ async function handleRequest(request, response) {
   }
   if (method === "GET" && pathname.startsWith("/static/")) {
     const name = pathname.slice("/static/".length);
-    if (["app.js", "cadastre.js", "landfills.js", "style.css"].includes(name)) {
+    if (["app.js", "cadastre.js", "samara.js", "landfills.js", "style.css"].includes(name)) {
       await serveFile(response, path.join(ROOT, "static"), name);
+      return;
+    }
+    const tileModules = new Map([
+      ["vendor/point-geometry.js", "@mapbox/point-geometry"],
+      ["vendor/vector-tile.js", "@mapbox/vector-tile"],
+      ["vendor/pbf.js", "pbf"],
+    ]);
+    if (tileModules.has(name)) {
+      await serveFile(response, path.join(ROOT, "node_modules", tileModules.get(name)), "index.js");
       return;
     }
     const leafletAssets = new Map([

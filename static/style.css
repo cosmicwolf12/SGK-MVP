@@ -147,16 +147,27 @@ td strong { color: var(--ink); font-weight: 700; }
 .cadastre-search-row { display: grid; grid-template-columns: minmax(220px,1fr) minmax(190px,.5fr) auto; gap: 8px; }
 .cadastre-search-row input, .cadastre-search-row select { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px; background: #fff; color: var(--ink); font-size: 11px; }
 .cadastre-search-row button:disabled { opacity: .6; cursor: wait; }
-.cadastre-status { min-height: 34px; display: flex; align-items: center; margin: 8px 0; color: var(--muted); font-size: 10px; }
+.cadastre-status, #samara-hint { color: #506681; font-size: 11px; }
+.cadastre-status:not(:empty) { margin: 0 0 10px; }
+.cadastre-online { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 12px 0; font-size: 11px; }
+.cadastre-online label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.cadastre-online input { accent-color: var(--blue); margin: 0; }
+.cadastre-online select, .cadastre-object select { max-width: 100%; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--line); background: white; color: var(--ink); }
+.cadastre-object select { width: 100%; font-size: 11px; }
+.cadastre-actions [hidden] { display: none; }
+.cadastre-section summary { cursor: pointer; }
+.cadastre-section summary::before { content: "+"; font-size: 15px; color: var(--blue); }
+.cadastre-section[open] summary::before { content: "−"; }
+.cadastre-section summary strong { margin-right: auto; padding-left: 7px; }
 .cadastre-layout { display: grid; grid-template-columns: minmax(0,1fr) 300px; gap: 12px; }
-.cadastre-map { min-width: 0; height: min(68vh,720px); min-height: 440px; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #e9eef2; }
+.cadastre-map { min-width: 0; height: min(68vh,720px); min-height: 440px; overflow: hidden; isolation: isolate; border: 1px solid var(--line); border-radius: 8px; background: #e9eef2; }
 .cadastre-sidebar { min-width: 0; max-height: min(68vh,720px); min-height: 440px; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
 .cadastre-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
-.cadastre-toolbar .cadastre-search-row { flex: 1 1 360px; grid-template-columns: minmax(220px,1fr) auto; }
+.cadastre-toolbar .cadastre-search-row { min-width: 0; flex: 1 1 360px; grid-template-columns: minmax(0,1fr) auto; }
 .cadastre-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .cadastre-file-button { cursor: pointer; }
 .cadastre-map.is-drawing { cursor: crosshair; }
-.cadastre-section { border-bottom: 1px solid var(--line); overflow: auto; max-height: 55%; }
+.cadastre-section { flex-shrink: 0; border-top: 1px solid var(--line); overflow: auto; max-height: 55%; }
 .layer-form { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .layer-form input, .layer-form select { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; background: #fff; color: var(--ink); font-size: 10px; }
 .layer-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #edf0f4; }
@@ -177,11 +188,11 @@ td.num { text-align: right; font-family: "DM Mono",monospace; white-space: nowra
 .cadastre-result:hover { background: #f4f7ff; }
 .cadastre-result strong { overflow-wrap: anywhere; font-size: 10px; }
 .cadastre-result span { color: var(--muted); font-size: 9px; }
-.cadastre-object { overflow: auto; padding: 12px; }
+.cadastre-object { flex: 1; overflow: auto; padding: 12px; }
 .cadastre-object-title { margin-bottom: 9px; overflow-wrap: anywhere; font-size: 11px; font-weight: 800; }
 .cadastre-detail { display: grid; gap: 3px; padding: 7px 0; border-bottom: 1px solid #edf0f4; }
-.cadastre-detail span { color: var(--muted); font-size: 9px; }
-.cadastre-detail strong { overflow-wrap: anywhere; font-size: 10px; font-weight: 600; }
+.cadastre-detail span { color: #63738a; font-size: 10px; }
+.cadastre-detail strong { overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
 .cadastre-attribution-note { padding: 10px 2px 0; color: var(--muted); font-size: 9px; line-height: 1.6; }
 .cadastre-map .leaflet-container { font: inherit; }
 .cadastre-map .leaflet-control-attribution { font-size: 9px; }
@@ -259,6 +270,8 @@ td.num { text-align: right; font-family: "DM Mono",monospace; white-space: nowra
   .upload-layout, .two-col, .map-layout, .drone-layout, .cadastre-layout { grid-template-columns: 1fr; }
   .cadastre-map { height: 58vh; min-height: 380px; }
   .cadastre-sidebar { max-height: none; min-height: 240px; }
+  .cadastre-object { flex: auto; }
+  .cadastre-section { max-height: none; }
 }
 @media (max-width: 620px) {
   .topbar { padding: 0 13px; }
