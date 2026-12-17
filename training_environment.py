@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import shutil
 import subprocess
 from typing import Any
@@ -18,8 +19,8 @@ def _detect_nvidia_smi() -> tuple[bool, str | None]:
             text=True,
             timeout=5,
         )
-    except (OSError, subprocess.SubprocessError) as error:
-        return True, f"Не удалось опросить NVIDIA GPU через nvidia-smi: {error}"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False, None
     devices = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     return bool(devices), ", ".join(devices) if devices else None
 
@@ -58,6 +59,18 @@ def get_training_environment() -> dict[str, Any]:
     return info
 
 
+def analysis_device() -> dict[str, Any]:
+    """Report the CUDA device available for automatic selection in the YOLO environment."""
+    info = get_training_environment()
+    devices = info["devices"]
+    return {
+        "device": None if info["error"] else ("cuda:0" if devices else "cpu"),
+        "gpu_name": devices[0]["name"] if devices else info["nvidia_details"],
+        "cuda_available": info["cuda_available"],
+        "torch_version": info["torch_version"],
+    }
+
+
 def resolve_training_device(requested: str | None) -> tuple[str, str | None]:
     if requested == "cpu":
         return "cpu", None
@@ -94,3 +107,7 @@ def resolve_training_device(requested: str | None) -> tuple[str, str | None]:
         return "cpu", f"GPU {device_index} недоступен ({detail}); обучение автоматически продолжится на CPU."
 
     raise ValueError(f"Неподдерживаемое устройство обучения: {requested}")
+
+
+if __name__ == "__main__":
+    print(json.dumps(analysis_device()))

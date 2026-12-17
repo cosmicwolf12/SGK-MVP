@@ -229,13 +229,26 @@ test("rejects API access without a session cookie", async () => {
   assert.deepEqual(await response.json(), { error: "Требуется вход в систему." });
 });
 
+test("the analysis device probe is private and shared across simultaneous requests", async () => {
+  const url = `${baseUrl}/api/analysis-device`;
+  assert.equal((await fetch(url)).status, 401);
+  const requests = await Promise.all([fetchAuthorized(url), fetchAuthorized(`${url}?refresh=1`)]);
+  const [first, second] = await Promise.all(requests.map(response => response.json()));
+  assert.equal(requests[0].status, 200);
+  assert.ok(Number.isFinite(first.checked_at));
+  assert.deepEqual(first, second);
+  assert.ok(["cpu", "cuda:0", null].includes(first.device));
+  if (first.device) assert.equal(first.cuda_available, first.device === "cuda:0");
+});
+
 test("serves the existing website and frontend assets", async () => {
   const page = await fetchAuthorized(baseUrl);
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /\/static\/app\.js/);
   assert.match(html, /Кадастровая карта/);
-  assert.match(html, /\/static\/vendor\/leaflet\.css/);
+  assert.match(html, /\/static\/vendor\/evamaps\.css/);
+  assert.match(html, /\/static\/vendor\/evamaps\.js/);
   assert.doesNotMatch(html, /url_for/);
   assert.match(html, /href="\/training\/"/);
   assert.match(html, /Дообучение модели/);
@@ -256,9 +269,10 @@ test("serves the existing website and frontend assets", async () => {
   assert.equal(cadastre.status, 200);
   assert.match(await cadastre.text(), /renderCadastreMap/);
 
-  for (const asset of ["leaflet.js", "leaflet.css", "images/marker-icon.png", "vector-tile.js", "point-geometry.js", "pbf.js"]) {
+  for (const asset of ["evamaps.js", "evamaps.css", "vector-tile.js", "point-geometry.js", "pbf.js"]) {
     const response = await fetchAuthorized(`${baseUrl}/static/vendor/${asset}`);
     assert.equal(response.status, 200, `expected map asset ${asset}`);
+    assert.match(response.headers.get("content-type"), asset.endsWith(".js") ? /javascript/ : /text\/css/);
   }
   const samara = await fetchAuthorized(`${baseUrl}/static/samara.js`);
   assert.equal(samara.status, 200);
@@ -488,6 +502,10 @@ test("persists ordered YOLO worker events and attributes completion to the uploa
     .filter(row => row.analysis_id === id);
   assert.deepEqual(events.map(row => [row.level, row.actor_username]), [["success", "test-user"], ["info", "test-user"]]);
   if (analysis.model_task === "classify") {
+    const device = await fetchAuthorized(`${baseUrl}/api/analysis-device`).then(response => response.json());
+    const modelLabel = name => name?.replace(/\/best\.pt$|\.pt$/i, "") ?? null;
+    assert.equal(device.model, modelLabel(analysis.model_name));
+    assert.equal(device.region_model, modelLabel(analysis.region_model_name));
     assert.equal(analysis.waste_summary.classified_frames, 1);
     const [frame] = analysis.classifications;
     assert.equal(frame.source_file, filename);

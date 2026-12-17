@@ -3,7 +3,7 @@ const breadcrumb = document.querySelector("#breadcrumb-current");
 const toastRegion = document.querySelector("#toast-region");
 const state = {
   page: "statistics", view: 0, selectedFiles: [], pollTimer: null, pollInFlight: false,
-  cadastreMap: null, trendData: [], logAnalyses: [],
+  destroyCadastreMap: null, trendData: [], logAnalyses: [],
 };
 const pageNames = {
   statistics: "СТАТИСТИКА",
@@ -39,10 +39,8 @@ function toast(message, kind = "success") {
 
 function setPage(page) {
   window.destroyLandfillMap?.();
-  if (state.cadastreMap) {
-    state.cadastreMap.remove();
-    state.cadastreMap = null;
-  }
+  state.destroyCadastreMap?.();
+  state.destroyCadastreMap = null;
   state.page = page;
   const view = ++state.view;
   document.querySelectorAll(".nav-item").forEach(button => {
@@ -207,6 +205,49 @@ function setSelectedFiles(files) {
   if (accepted.length !== files.length) toast("Часть файлов пропущена: поддерживаются фото, видео и ZIP-архивы с фотографиями.", "error");
 }
 
+function deviceMarkup() {
+  return `<section class="analysis-device" aria-label="Устройство анализа">
+    <div class="device-info" role="status" aria-live="polite"></div>
+    <button class="btn btn-small" type="button" aria-label="Проверить видеокарту сервера повторно">Обновить</button>
+  </section>`;
+}
+
+function initAnalysisDevice() {
+  const panel = content.querySelector(".analysis-device");
+  const info = panel.querySelector(".device-info");
+  const button = panel.querySelector("button");
+  async function check(refresh) {
+    button.disabled = true;
+    info.textContent = "Проверяем видеокарту сервера…";
+    try {
+      const result = await api(`/api/analysis-device${refresh ? "?refresh=1" : ""}`);
+      if (!panel.isConnected) return;
+      if (!result?.device) {
+        info.textContent = "Не удалось определить устройство анализа. Повторите проверку.";
+        return;
+      }
+      const gpu = result.device === "cuda:0";
+      const card = result.gpu_name || "PyTorch не обнаружил доступную видеокарту";
+      const checked = new Date(result.checked_at).toLocaleTimeString("ru-RU");
+      const models = result.model
+        ? `<span>Основная модель · <strong>${escapeHtml(result.model)}</strong></span>`
+          + (result.region_model ? `<span>Разметка · <strong>${escapeHtml(result.region_model)}</strong></span>` : "")
+        : "Файл основной модели не найден";
+      info.innerHTML = `<div class="device-heading"><strong>Видеокарта сервера</strong>
+        <span class="badge badge-${gpu ? "green" : "blue"}">Автовыбор · ${gpu ? "GPU 0" : "CPU"}</span></div>
+        <div>${escapeHtml(card)}</div>
+        <div class="device-heading">${models}</div>
+        <small>CUDA ${result.cuda_available ? "доступна" : "недоступна"} · PyTorch ${escapeHtml(result.torch_version)} · Проверено в ${escapeHtml(checked)}</small>`;
+    } catch {
+      info.textContent = "Сервер не ответил на запрос об устройстве. Повторите проверку.";
+    } finally {
+      button.disabled = false;
+    }
+  }
+  button.addEventListener("click", () => check(true));
+  void check(false);
+}
+
 async function renderUpload() {
   const view = state.view;
   const analyses = await api("/api/analyses");
@@ -241,12 +282,14 @@ async function renderUpload() {
       </div>
       <div class="card analysis-panel">
         <h2>Анализ ИИ</h2><p>Задачи, последние результаты и быстрый переход к отчёту.</p>
+        ${deviceMarkup()}
         <div id="analysis-jobs" class="progress-list">${analyses.slice(0, 8).map(jobMarkup).join("") || `<div class="empty-inline">Загруженных файлов пока нет.</div>`}</div>
         <div class="section-title" style="margin-top:20px"><h2>Последние результаты</h2><button class="btn" data-nav="logs">Открыть логи</button></div>
         <div id="upload-detections" class="defect-list"><div class="loading">Загружаю…</div></div>
       </div>
     </div>`;
 
+  initAnalysisDevice();
   document.querySelector("#media-files").addEventListener("change", event => setSelectedFiles([...event.target.files]));
   const dropzone = document.querySelector("#dropzone");
   dropzone.addEventListener("dragover", event => { event.preventDefault(); dropzone.classList.add("dragover"); });
@@ -549,10 +592,12 @@ async function renderLogs(analyses) {
     content.innerHTML = `
     ${heading("Логи анализа", "Состояние задач, число обработанных кадров и результаты модели.")}
     <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Загрузить медиа</button></div>
+      ${deviceMarkup()}
       <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
       <div id="analysis-table"><div class="loading">Загружаю…</div></div>
     </div>
       <div class="card card-pad" style="margin-top:14px"><div class="section-title"><h2>Журнал событий</h2><small>События вашей учётной записи</small></div><div id="event-log"><div class="loading">Загружаю…</div></div></div>`;
+    initAnalysisDevice();
     content.querySelector("#analysis-search").addEventListener("input", filterAnalyses);
     content.querySelector("#analysis-state").addEventListener("change", filterAnalyses);
   }

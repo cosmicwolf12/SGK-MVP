@@ -16,7 +16,7 @@ const repeatPair = item => item.surveys.some(repeat => repeat.kind === "follow_u
   item.surveys.some(base => base.kind === "baseline" && base.captured_on < repeat.captured_on));
 
 let landfillMap;
-window.destroyLandfillMap = () => { landfillMap?.remove(); landfillMap = null; };
+window.destroyLandfillMap = () => { landfillMap?.destroy(); landfillMap = null; };
 
 function lfJSON(url, method, body) {
   return api(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -156,59 +156,79 @@ function registryCalculations(item, layers, editable) {
 }
 
 function initRegistryMap(item, done) {
-  const L = window.L;
+  const E = window.EvaMaps;
   const target = document.getElementById("landfill-map");
-  if (!L) { target.textContent = "Leaflet не загружен."; return; }
+  if (!E) { target.textContent = "Не удалось загрузить EvaMaps."; return; }
   const editable = item.status === "new";
-  const map = landfillMap = L.map(target).setView([item.center_lat ?? 53.52, item.center_lon ?? 49.30], item.center_lat == null ? 12 : 17);
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap" }).addTo(map);
+  const map = landfillMap = E.create(target, {
+    center: [item.center_lon ?? 49.30, item.center_lat ?? 53.52], zoom: item.center_lat == null ? 12 : 17,
+    fullscreenControl: true,
+  });
   const rasters = item.surveys.filter(survey => survey.media_type === "orthophoto" && survey.preview?.bounds);
   const picker = document.getElementById("landfill-layer");
-  let overlay;
+  // Keep the raster below the contour even when switching surveys after editing.
+  const imagery = E.layerGroup().addTo(map);
   function showRaster() {
-    if (overlay) map.removeLayer(overlay);
+    imagery.clearLayers();
     const survey = rasters.find(candidate => candidate.id === picker.value);
     if (!survey) return;
-    overlay = L.imageOverlay(survey.preview_url, survey.preview.bounds, { opacity: 0.86 }).addTo(map);
-    if (!item.polygon) map.fitBounds(overlay.getBounds(), { padding: [20, 20], maxZoom: 19 });
+    // geo_worker returns [lat, lon] bounds. Stored GeoJSON is already [lon, lat].
+    const bounds = survey.preview.bounds.map(([lat, lon]) => [lon, lat]);
+    const overlay = E.imageOverlay(new URL(survey.preview_url, location.origin).href, bounds, { opacity: 0.86 });
+    imagery.addLayer(overlay);
+    if (!item.polygon) map.fitBounds(bounds, { padding: 20, maxZoom: 19 });
   }
   for (const survey of rasters) picker.add(new Option(`${survey.kind === "baseline" ? "До работ" : "После работ"} · ${lfDate(survey.captured_on)}`, survey.id));
   if (rasters.length) picker.value = rasters[0].id;
   picker.disabled = !rasters.length;
   picker.addEventListener("change", showRaster);
   showRaster();
-  if (item.cadastre) L.geoJSON({ type: "FeatureCollection", features: item.cadastre.parcels.map(parcel => ({ type: "Feature", geometry: parcel.geometry })) },
-    { style: { color: "#2563eb", weight: 2, fillOpacity: 0.13 }, interactive: false }).addTo(map);
-  let points = item.polygon?.coordinates[0].slice(0, -1).map(([lon, lat]) => L.latLng(lat, lon)) ?? [];
+  if (item.cadastre) E.geoJSON({ type: "FeatureCollection", features: item.cadastre.parcels.map(parcel => ({ type: "Feature", geometry: parcel.geometry })) },
+    { style: { color: "#2563eb", weight: 2, fillOpacity: 0.13 } }).addTo(map);
+  let points = item.polygon?.coordinates[0].slice(0, -1) ?? [];
   let drawing = editable && points.length === 0;
-  const line = L.polygon(points, { color: "#d9464d", fillOpacity: 0.17, interactive: false }).addTo(map);
-  if (line.getBounds().isValid()) map.fitBounds(line.getBounds(), { padding: [30, 30], maxZoom: 19 });
+  const line = E.polygon(points, { color: "#d9464d", fillOpacity: 0.17 }).addTo(map);
+  if (points.length) map.fitBounds(E.LngLatBounds.fromLngLats(points), { padding: 30, maxZoom: 19 });
   if (!editable) return;
-  const markers = L.layerGroup().addTo(map);
+  const segment = E.polyline([], { color: "#d9464d" }).addTo(map);
+  const markers = E.layerGroup().addTo(map);
   const hint = document.getElementById("landfill-draw-hint");
   const draw = document.getElementById("landfill-draw");
   const save = document.getElementById("landfill-save-contour");
+  function updateLine() {
+    line.setLngLats(points);
+    segment.setLngLats(points.length === 2 ? points : []);
+  }
   function refresh() {
-    line.setLatLngs(points);
+    updateLine();
     markers.clearLayers();
     points.forEach((point, index) => {
-      const marker = L.marker(point, { draggable: true, title: `Вершина ${index + 1}` }).addTo(markers);
-      marker.on("drag", event => { points[index] = event.target.getLatLng(); line.setLatLngs(points); });
-      marker.on("contextmenu", () => { points.splice(index, 1); refresh(); });
+      const icon = document.createElement("span");
+      icon.className = "registry-vertex";
+      icon.addEventListener("contextmenu", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        points.splice(index, 1);
+        refresh();
+      });
+      const marker = E.marker(point, { icon, draggable: true, title: `Вершина ${index + 1}` });
+      marker.on("drag", ({ lngLat }) => { points[index] = lngLat; updateLine(); });
+      markers.addLayer(marker);
     });
+    map.setDoubleClickZoom(!drawing);
+    target.classList.toggle("is-drawing", drawing);
     hint.textContent = drawing ? `Рисование включено: нажимайте по краю объекта. Вершин: ${points.length}.` : `Вершин: ${points.length}. Их можно перетащить или удалить правым кликом.`;
     draw.setAttribute("aria-pressed", String(drawing));
     save.disabled = points.length < 3;
   }
-  map.on("click", event => { if (drawing && points.length < 500) { points.push(event.latlng); refresh(); } });
+  map.on("click", ({ lngLat }) => { if (drawing && points.length < 500) { points.push(lngLat); refresh(); } });
   draw.onclick = () => { drawing = !drawing; refresh(); };
   document.getElementById("landfill-undo").onclick = () => { points.pop(); refresh(); };
   document.getElementById("landfill-reset").onclick = () => { points = []; drawing = true; refresh(); };
   save.onclick = async () => {
     save.disabled = true;
     try {
-      const ring = points.map(point => [point.lng, point.lat]);
-      const next = await lfJSON(`${lfPath(item.id)}/contour`, "PUT", { geometry: { type: "Polygon", coordinates: [ring] } });
+      const next = await lfJSON(`${lfPath(item.id)}/contour`, "PUT", { geometry: { type: "Polygon", coordinates: [points] } });
       if (save.isConnected) { done(next); toast("Контур сохранён как черновик."); }
     } catch (error) { if (save.isConnected) { refresh(); toast(error.message, "error"); } }
   };

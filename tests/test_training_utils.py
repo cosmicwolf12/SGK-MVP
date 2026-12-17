@@ -16,6 +16,25 @@ from training_environment import resolve_training_device
 
 
 class DatasetValidationTests(unittest.TestCase):
+    def test_analysis_device_distinguishes_driver_visibility_from_cuda(self):
+        torch = types.SimpleNamespace(__version__="test", cuda=types.SimpleNamespace(
+            is_available=lambda: False, device_count=lambda: 1, get_device_name=lambda i: "CUDA GPU",
+        ))
+        with patch.dict(sys.modules, {"torch": torch}), \
+                patch.object(training_environment, "_detect_nvidia_smi", return_value=(True, "NVIDIA GPU")):
+            cpu = training_environment.analysis_device()
+            self.assertEqual((cpu["device"], cpu["gpu_name"], cpu["cuda_available"]), ("cpu", "NVIDIA GPU", False))
+            torch.cuda.is_available = lambda: True
+            gpu = training_environment.analysis_device()
+            self.assertEqual((gpu["device"], gpu["gpu_name"], gpu["cuda_available"]), ("cuda:0", "CUDA GPU", True))
+
+    def test_analysis_device_does_not_claim_cpu_when_torch_fails(self):
+        with patch.dict(sys.modules, {"torch": None}), \
+                patch.object(training_environment, "_detect_nvidia_smi", return_value=(False, None)):
+            result = training_environment.analysis_device()
+            self.assertIsNone(result["device"])
+            self.assertNotIn("error", result)
+
     def test_automatic_device_selection_uses_cpu_without_cuda(self):
         fake_torch = types.SimpleNamespace(
             __version__="test-cpu",

@@ -2,10 +2,10 @@
 
 const NUMBER_FORMAT = new Intl.NumberFormat("ru-RU");
 const SAMARA_PLACES = [
-  ["Самара", 53.195, 50.111], ["Вся область", 53.23, 50.7, 7],
-  ["Тольятти", 53.51, 49.416], ["Сызрань", 53.155, 48.472],
-  ["Кинель", 53.223, 50.65], ["Похвистнево", 53.651, 52.126],
-  ["Кошки", 54.202, 50.467], ["Большая Глушица", 52.387, 50.474],
+  ["Самара", [50.111, 53.195]], ["Вся область", [50.7, 53.23], 7],
+  ["Тольятти", [49.416, 53.51]], ["Сызрань", [48.472, 53.155]],
+  ["Кинель", [50.65, 53.223]], ["Похвистнево", [52.126, 53.651]],
+  ["Кошки", [50.467, 54.202]], ["Большая Глушица", [50.474, 52.387]],
 ];
 const CRS_OPTIONS = [
   ["EPSG:4326", "WGS 84 (EPSG:4326) — GeoJSON и XML в градусах"],
@@ -51,9 +51,97 @@ function downloadJson(filename, payload) {
   URL.revokeObjectURL(url);
 }
 
+function polygonParts(geometry) {
+  return geometry.type === "MultiPolygon" ? geometry.coordinates : [geometry.coordinates];
+}
+
+function polygonBounds(geometries) {
+  return EvaMaps.LngLatBounds.fromLngLats(geometries.flatMap(polygonParts).flatMap(rings => rings[0]));
+}
+
+// One EvaMaps canvas layer per dataset, not a separate SVG for each of 2,000 parcels.
+// Cache paths in the initial viewport and transform them together when the map moves.
+function polygonOverlay(style, zIndex) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  canvas.className = "cadastre-polygons";
+  let features = [], shapes = [], origin, zoom, redraw;
+  let offset, scale;
+  return {
+    onAdd(element, requestRender) {
+      element.style.pointerEvents = "none";
+      element.style.zIndex = zIndex;
+      element.append(canvas);
+      redraw = requestRender;
+    },
+    onRemove() {
+      canvas.remove();
+      redraw = null;
+      shapes = [];
+      origin = null;
+    },
+    setFeatures(rows) {
+      features = rows;
+      origin = null;
+      shapes = [];
+      redraw?.();
+    },
+    onRender(view) {
+      const dpr = Math.min(2, window.devicePixelRatio);
+      const width = Math.round(view.width * dpr), height = Math.round(view.height * dpr);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      ctx.clearRect(0, 0, width, height);
+      if (!features.length) return;
+      if (!origin) {
+        origin = view.center;
+        zoom = view.zoom;
+        const center = view.project(origin);
+        for (const feature of features) {
+          const paint = typeof style === "function" ? style(feature) : style;
+          for (const rings of polygonParts(feature.geometry)) {
+            const path = new Path2D();
+            for (const ring of rings) {
+              for (const [index, coord] of ring.entries()) {
+                const p = view.project(coord);
+                if (index) path.lineTo(p.x - center.x, p.y - center.y);
+                else path.moveTo(p.x - center.x, p.y - center.y);
+              }
+              path.closePath();
+            }
+            shapes.push({ feature, paint, path });
+          }
+        }
+      }
+      offset = view.locationPoint(origin);
+      scale = 2 ** (view.zoom - zoom);
+      ctx.save();
+      ctx.setTransform(dpr * scale, 0, 0, dpr * scale, offset.x * dpr, offset.y * dpr);
+      for (const { path, paint } of shapes) {
+        ctx.fillStyle = paint.fillColor;
+        ctx.globalAlpha = paint.fillOpacity;
+        ctx.fill(path, "evenodd");
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = paint.color;
+        ctx.lineWidth = paint.weight / scale;
+        ctx.setLineDash(paint.dashed ? [4 / scale, 3 / scale] : []);
+        ctx.stroke(path);
+      }
+      ctx.restore();
+    },
+    find(point) {
+      if (!shapes.length) return null;
+      const x = (point.x - offset.x) / scale, y = (point.y - offset.y) / scale;
+      return shapes.findLast(({ path }) => ctx.isPointInPath(path, x, y, "evenodd"))?.feature;
+    },
+  };
+}
+
 async function renderCadastreMap() {
   content.innerHTML = `
-    ${heading("Кадастровая карта", "Участки Самарской области из ГИСОГД. Для расчёта пересечений загрузите КПТ или GeoJSON.")}
+    ${heading("Кадастровая карта", "EvaMaps с участками Самарской области из ГИСОГД. Для расчёта пересечений загрузите КПТ или GeoJSON.")}
     <div class="card card-pad cadastre-card">
       <div class="cadastre-toolbar">
         <form id="cadastre-search-form" class="cadastre-search-row">
@@ -101,38 +189,34 @@ async function renderCadastreMap() {
       </div>
       <div id="contour-result" class="contour-result"></div>
       <div class="cadastre-attribution-note">
-        Онлайн-слой ГИСОГД служит для просмотра. Площадь пересечений рассчитывается в UTM по загруженным файлам.
+        <a href="https://gisogd.samregion.ru/ws/map/" target="_blank" rel="noopener">Онлайн-слой ГИСОГД</a> служит для просмотра. Площадь пересечений рассчитывается в UTM по загруженным файлам.
         Для МСК нужны официальные параметры пересчёта.
       </div>
     </div>`;
 
   const mapElement = document.querySelector("#cadastre-map");
-  if (!window.L) {
-    document.querySelector("#cadastre-status").textContent = "Не удалось загрузить библиотеку карты.";
+  const E = window.EvaMaps;
+  if (!E) {
+    document.querySelector("#cadastre-status").textContent = "Не удалось загрузить EvaMaps.";
     return;
   }
-  const L = window.L;
-  const [, startLat, startLon] = SAMARA_PLACES[0];
-  const map = L.map(mapElement, { preferCanvas: true }).setView([startLat, startLon], 17);
-  state.cadastreMap = map;
-  const osmBase = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>',
-  }).addTo(map);
-  const satellite = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
-    maxZoom: 19,
+  const map = new E.Map(mapElement, { center: SAMARA_PLACES[0][1], zoom: 17, maxZoom: 19, fullscreenControl: true });
+  const themes = E.themeLayers();
+  const satellite = new E.TileLayer({
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     attribution: "Esri World Imagery",
   });
-  // Официальный слой НСПД грузится напрямую браузером пользователя, как на nspd.gov.ru.
-  const nspdParcels = L.tileLayer.wms("https://nspd.gov.ru/api/aeggis/v3/36048/wms", {
+  const nspdParcels = E.wmsLayer({
+    url: "https://nspd.gov.ru/api/aeggis/v3/36048/wms",
     layers: "36048",
     format: "image/png",
     transparent: true,
     version: "1.3.0",
-    maxZoom: 19,
     attribution: "НСПД",
   });
-  const osmContext = L.layerGroup();
+  const osmContext = polygonOverlay(feature => feature.properties.building
+    ? { color: "#8a5a00", weight: 1, fillColor: "#f5a623", fillOpacity: 0.3 }
+    : { color: "#2e7d32", weight: 1, dashed: true, fillColor: "#66bb6a", fillOpacity: 0.12 }, 1);
   let osmToken = 0;
   let osmTimer = null;
   let osmController = null;
@@ -142,33 +226,22 @@ async function renderCadastreMap() {
   let parcelTimer = null;
   let parcelController = null;
   let displayedParcelCache = null;
-  const OSM_STYLE = feature => feature.properties.building
-    ? { color: "#8a5a00", weight: 1, fillColor: "#f5a623", fillOpacity: 0.3 }
-    : { color: "#2e7d32", weight: 1, dashArray: "4 3", fillColor: "#66bb6a", fillOpacity: 0.12 };
   const containsBounds = (outer, inner) => outer.west <= inner.west && outer.south <= inner.south
     && outer.east >= inner.east && outer.north >= inner.north;
-  const currentBounds = () => {
-    const bounds = map.getBounds();
-    return { west: bounds.getWest(), south: bounds.getSouth(), east: bounds.getEast(), north: bounds.getNorth() };
-  };
-  const renderOsmFeatures = features => {
-    osmContext.clearLayers();
-    L.geoJSON({ type: "FeatureCollection", features }, {
-      style: OSM_STYLE,
-      onEachFeature: (feature, layer) => {
-        const t = feature.properties;
-        layer.bindTooltip(t.building ? `Здание${t.name ? ": " + t.name : ""}` : `Землепользование: ${t.landuse}${t.name ? " · " + t.name : ""}`);
-      },
-    }).addTo(osmContext);
-  };
+  mapElement.addEventListener("pointermove", event => {
+    if (!map.hasLayer(osmContext) || event.buttons) return;
+    const rect = mapElement.getBoundingClientRect();
+    const t = osmContext.find({ x: event.clientX - rect.left - mapElement.clientLeft, y: event.clientY - rect.top - mapElement.clientTop })?.properties;
+    mapElement.title = t ? [t.building ? "Здание" : `Землепользование: ${t.landuse}`, t.name].filter(Boolean).join(" · ") : "";
+  });
   const loadOsmContext = async () => {
     if (!map.hasLayer(osmContext) || map.getZoom() < 15) return;
-    const bounds = currentBounds();
+    const bounds = map.getBounds();
     if (osmCache && osmCache.expiresAt > Date.now() && containsBounds(osmCache.bounds, bounds)) {
       osmRequestKey = "";
       osmController?.abort();
       osmController = null;
-      renderOsmFeatures(osmCache.features);
+      osmContext.setFeatures(osmCache.features);
       return;
     }
     const box = `${bounds.south},${bounds.west},${bounds.north},${bounds.east}`;
@@ -195,7 +268,7 @@ async function renderCadastreMap() {
         geometry: { type: "Polygon", coordinates: [el.geometry.map(p => [p.lon, p.lat])] },
       }));
       osmCache = { bounds, features, expiresAt: Date.now() + 5 * 60 * 1000 };
-      renderOsmFeatures(features);
+      osmContext.setFeatures(features);
     } catch (error) {
       if (error.name !== "AbortError" && token === osmToken) {
         document.querySelector("#cadastre-status").textContent = "Справочный слой OSM временно недоступен.";
@@ -209,16 +282,16 @@ async function renderCadastreMap() {
     osmController?.abort();
     osmController = null;
     if (!map.hasLayer(osmContext) || map.getZoom() < 15) {
+      osmContext.setFeatures([]);
+      mapElement.removeAttribute("title");
       return;
     }
     osmTimer = window.setTimeout(() => { void loadOsmContext(); }, 350);
   };
-  L.control.layers(
-    { "Схема OSM": osmBase, "Спутник": satellite },
-    { "Участки НСПД (онлайн)": nspdParcels, "OSM: землепользование и здания (справочно)": osmContext },
-    { collapsed: true },
-  ).addTo(map);
-  map.on("moveend overlayadd", scheduleOsmContext);
+  const layers = E.layersControl(themes, {
+    "Спутник Esri": satellite, "Участки НСПД": nspdParcels, "Здания и земли OSM": osmContext,
+  }).addTo(map);
+  map.on("moveend", scheduleOsmContext).on("resize", scheduleOsmContext);
 
   const status = document.querySelector("#cadastre-status");
   const objectElement = document.querySelector("#cadastre-object");
@@ -228,9 +301,9 @@ async function renderCadastreMap() {
   const finishButton = document.querySelector("#contour-finish");
   const clearButton = document.querySelector("#contour-clear");
 
-  const PARCEL_STYLE = { color: "#1554c0", weight: 1.5, fillColor: "#4285f4", fillOpacity: 0.15 };
-  let parcelLayer = null;
-  let searchLayer = null;
+  const parcelLayer = polygonOverlay({ color: "#1554c0", weight: 1.5, fillColor: "#4285f4", fillOpacity: 0.15 }, 2);
+  const searchLayer = polygonOverlay({ color: "#e24b39", weight: 3, fillColor: "#ffb34f", fillOpacity: 0.3 }, 2);
+  map.add(parcelLayer).add(searchLayer);
   let contourLayer = null;
   let overlapLayer = null;
   let drawing = false;
@@ -238,6 +311,15 @@ async function renderCadastreMap() {
   let draftLayer = null;
   let lastContour = null;
   let samara = null;
+  const isDark = () => map.hasLayer(satellite) || map.hasLayer(themes["Тёмная"]);
+  layers.on("baseChange", () => samara?.repaint());
+  layers.on("overlayChange", ({ layer, active }) => {
+    if (layer === osmContext) scheduleOsmContext();
+    if (layer === satellite) {
+      if (active && map.hasLayer(nspdParcels)) map.remove(nspdParcels).add(nspdParcels);
+      samara?.repaint();
+    }
+  });
   const enabled = document.querySelector("#samara-enabled");
   const numbers = document.querySelector("#samara-numbers");
   const hint = document.querySelector("#samara-hint");
@@ -250,20 +332,20 @@ async function renderCadastreMap() {
     }
   };
   document.querySelector("#samara-place").addEventListener("change", event => {
-    const [, lat, lon, zoom = 17] = SAMARA_PLACES[event.target.value];
+    const [, center, zoom = 17] = SAMARA_PLACES[event.target.value];
     clearOnline();
     if (!drawing) status.textContent = "";
-    map.setView([lat, lon], zoom);
+    map.setView(center, zoom);
   });
-  import("./samara.js").then(({ samaraLayer }) => {
+  import("./samara.js?v=2").then(({ samaraLayer }) => {
     if (!mapElement.isConnected) return;
-    samara = samaraLayer(map, satellite, hint, numbers);
+    samara = samaraLayer(map, isDark, hint, numbers);
     const toggle = () => {
       numbers.disabled = !enabled.checked;
-      if (enabled.checked) samara.grid.addTo(map);
+      if (enabled.checked) map.add(samara.grid);
       else {
         clearOnline();
-        samara.grid.remove();
+        map.remove(samara.grid);
       }
     };
     enabled.addEventListener("change", toggle);
@@ -273,12 +355,15 @@ async function renderCadastreMap() {
     enabled.disabled = numbers.disabled = true;
     hint.textContent = "Не удалось подключить ГИСОГД. Доступны локальные слои.";
   });
-  map.on("unload", () => {
+  state.destroyCadastreMap = () => {
+    osmToken++;
+    loadToken++;
     window.clearTimeout(osmTimer);
     window.clearTimeout(parcelTimer);
     osmController?.abort();
     parcelController?.abort();
-  });
+    map.destroy();
+  };
 
   const showParcel = feature => {
     clearOnline();
@@ -305,14 +390,6 @@ async function renderCadastreMap() {
     objectElement.append(details);
     choose(0);
   };
-  const makeParcelLayer = (collection, style) => L.geoJSON(collection, {
-    style,
-    onEachFeature: (feature, layer) => layer.on("click", event => {
-      if (drawing) return;
-      L.DomEvent.stopPropagation(event);
-      showParcel(feature);
-    }),
-  });
 
   let loadToken = 0;
   let parcelRequestKey = "";
@@ -323,19 +400,17 @@ async function renderCadastreMap() {
       parcelController?.abort();
       parcelController = null;
       displayedParcelCache = null;
-      if (parcelLayer) map.removeLayer(parcelLayer);
-      parcelLayer = null;
+      parcelLayer.setFeatures([]);
       return;
     }
-    const bounds = currentBounds();
+    const bounds = map.getBounds();
     const cached = parcelCache.find(entry => entry.expiresAt > Date.now() && containsBounds(entry.bounds, bounds));
     if (cached) {
       parcelRequestKey = "";
       parcelController?.abort();
       parcelController = null;
       if (displayedParcelCache !== cached) {
-        if (parcelLayer) map.removeLayer(parcelLayer);
-        parcelLayer = makeParcelLayer(cached.collection, PARCEL_STYLE).addTo(map);
+        parcelLayer.setFeatures(cached.collection.features);
         displayedParcelCache = cached;
       }
       if (cached.collection.truncated) status.textContent = "Показаны первые 2000 участков — приблизьте карту.";
@@ -350,8 +425,7 @@ async function renderCadastreMap() {
     try {
       const collection = await api(`/api/cadastre/parcels?bbox=${bbox}`, { signal: parcelController.signal });
       if (token !== loadToken || !mapElement.isConnected) return;
-      if (parcelLayer) map.removeLayer(parcelLayer);
-      parcelLayer = makeParcelLayer(collection, PARCEL_STYLE).addTo(map);
+      parcelLayer.setFeatures(collection.features);
       displayedParcelCache = { bounds, collection, expiresAt: Date.now() + 30 * 1000 };
       parcelCache.unshift(displayedParcelCache);
       parcelCache.splice(3);
@@ -372,11 +446,12 @@ async function renderCadastreMap() {
     }
     parcelTimer = window.setTimeout(() => { void loadParcels(); }, 250);
   };
-  map.on("moveend", scheduleParcels);
+  map.on("moveend", scheduleParcels).on("resize", scheduleParcels);
   scheduleParcels();
   const invalidateParcelCache = () => {
     parcelCache.length = 0;
     displayedParcelCache = null;
+    searchLayer.setFeatures([]);
   };
 
   const refreshLayers = async () => {
@@ -421,8 +496,7 @@ async function renderCadastreMap() {
       form.reset();
       await refreshLayers();
       invalidateParcelCache();
-      const { west, south, east, north } = layer.bounds;
-      map.fitBounds([[south, west], [north, east]], { maxZoom: 16, padding: [30, 30] });
+      map.fitBounds(layer.bounds, { maxZoom: 16, padding: 30 });
       status.textContent = `Слой «${layer.name}» загружен: ${NUMBER_FORMAT.format(layer.parcel_count)} участков.`;
       toast("Кадастровый слой загружен.");
       scheduleParcels();
@@ -440,7 +514,7 @@ async function renderCadastreMap() {
     try {
       const collection = await api(`/api/cadastre/search?${new URLSearchParams({ query })}`);
       if (!mapElement.isConnected) return;
-      if (searchLayer) map.removeLayer(searchLayer);
+      searchLayer.setFeatures(collection.features);
       if (!collection.features.length) {
         const matches = samara?.find({ number: query }) || [];
         showOnline(matches);
@@ -452,8 +526,7 @@ async function renderCadastreMap() {
         }
         return;
       }
-      searchLayer = makeParcelLayer(collection, { color: "#e24b39", weight: 3, fillColor: "#ffb34f", fillOpacity: 0.3 }).addTo(map);
-      map.fitBounds(searchLayer.getBounds(), { maxZoom: 17, padding: [30, 30] });
+      map.fitBounds(polygonBounds(collection.features.map(feature => feature.geometry)), { maxZoom: 17, padding: 30 });
       showParcel(collection.features[0]);
       status.textContent = `Найдено участков: ${collection.features.length}.`;
     } catch (error) {
@@ -464,17 +537,18 @@ async function renderCadastreMap() {
   const stopDrawing = () => {
     drawing = false;
     vertices = [];
-    if (draftLayer) map.removeLayer(draftLayer);
+    draftLayer?.remove();
     draftLayer = null;
     mapElement.classList.remove("is-drawing");
-    map.doubleClickZoom.enable();
+    map.setDoubleClickZoom(true);
     drawButton.hidden = false;
     finishButton.hidden = true;
   };
 
   const clearContour = () => {
     stopDrawing();
-    for (const layer of [contourLayer, overlapLayer]) if (layer) map.removeLayer(layer);
+    contourLayer?.remove();
+    overlapLayer?.remove();
     contourLayer = overlapLayer = null;
     lastContour = null;
     resultElement.innerHTML = "";
@@ -526,9 +600,9 @@ async function renderCadastreMap() {
         body: JSON.stringify({ geometry }),
       });
       lastContour = geometry;
-      if (overlapLayer) map.removeLayer(overlapLayer);
-      overlapLayer = L.geoJSON(result.parcels.map(item => ({ type: "Feature", properties: {}, geometry: item.geometry })), {
-        style: { color: "#b3261e", weight: 1, fillColor: "#e24b39", fillOpacity: 0.45, interactive: false },
+      overlapLayer?.remove();
+      overlapLayer = E.geoJSON({ type: "GeometryCollection", geometries: result.parcels.map(item => item.geometry) }, {
+        style: { color: "#b3261e", weight: 1, fillColor: "#e24b39", fillOpacity: 0.45 },
       }).addTo(map);
       renderResult(result);
       clearButton.hidden = false;
@@ -540,18 +614,19 @@ async function renderCadastreMap() {
   };
 
   const showContour = geometry => {
-    if (contourLayer) map.removeLayer(contourLayer);
-    contourLayer = L.geoJSON(geometry, {
-      style: { color: "#d97706", weight: 3, fillColor: "#fbbf24", fillOpacity: 0.2, dashArray: "6 4" },
+    const bounds = polygonBounds([geometry]);
+    contourLayer?.remove();
+    contourLayer = E.geoJSON(geometry, {
+      style: { color: "#d97706", weight: 3, fillColor: "#fbbf24", fillOpacity: 0.2 },
     }).addTo(map);
-    map.fitBounds(contourLayer.getBounds(), { maxZoom: 18, padding: [40, 40] });
+    map.fitBounds(bounds, { maxZoom: 18, padding: 40 });
   };
 
   drawButton.addEventListener("click", () => {
     clearContour();
     drawing = true;
     mapElement.classList.add("is-drawing");
-    map.doubleClickZoom.disable();
+    map.setDoubleClickZoom(false);
     drawButton.hidden = true;
     finishButton.hidden = false;
     clearButton.hidden = false;
@@ -559,14 +634,17 @@ async function renderCadastreMap() {
   });
   map.on("click", event => {
     if (!drawing) {
-      if (samara && enabled.checked) showOnline(samara.find({ latlng: event.latlng }));
+      const feature = searchLayer.find(event.point) || parcelLayer.find(event.point);
+      if (feature) showParcel(feature);
+      else if (samara && enabled.checked) showOnline(samara.find({ point: event.point }));
       return;
     }
-    vertices.push([event.latlng.lng, event.latlng.lat]);
-    if (draftLayer) map.removeLayer(draftLayer);
-    draftLayer = L.polygon(vertices.map(([lon, lat]) => [lat, lon]), {
-      color: "#d97706", weight: 3, fillOpacity: 0.15, interactive: false,
-    }).addTo(map);
+    vertices.push(event.lngLat);
+    draftLayer?.remove();
+    const outline = vertices.length > 2 ? E.polygon(vertices, { color: "#d97706", weight: 3, fillOpacity: 0.15 })
+      : E.polyline(vertices, { color: "#d97706" });
+    draftLayer = E.layerGroup([outline, E.pointsLayer(vertices, { color: "#b45309", radius: 4 })]).addTo(map);
+    status.textContent = `Вершин: ${vertices.length}. ${vertices.length < 3 ? "Нужно минимум 3." : "Нажмите «Завершить», чтобы рассчитать площадь."}`;
   });
   finishButton.addEventListener("click", async () => {
     if (vertices.length < 3) {

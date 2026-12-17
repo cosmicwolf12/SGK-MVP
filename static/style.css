@@ -113,6 +113,11 @@ td strong { color: var(--ink); font-weight: 700; }
 .progress-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .progress-item small { color: var(--muted); font-size: 9px; }
 .analysis-panel { padding: 17px; }
+.analysis-device { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--page); }
+.device-info { flex: 1 1 220px; min-width: 0; display: grid; gap: 5px; font-size: 11px; overflow-wrap: anywhere; }
+.device-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; font-size: 12px; }
+.device-info small { color: #51647d; line-height: 1.5; font-size: 10px; }
+.analysis-device button:disabled { opacity: .6; cursor: wait; }
 .analysis-panel h2 { margin: 0 0 5px; font-size: 14px; }
 .analysis-panel > p { margin: 0 0 16px; color: var(--muted); font-size: 10px; }
 .defect-list { display: grid; gap: 8px; }
@@ -166,7 +171,7 @@ td strong { color: var(--ink); font-weight: 700; }
 .cadastre-toolbar .cadastre-search-row { min-width: 0; flex: 1 1 360px; grid-template-columns: minmax(0,1fr) auto; }
 .cadastre-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .cadastre-file-button { cursor: pointer; }
-.cadastre-map.is-drawing { cursor: crosshair; }
+.is-drawing .eva-map { cursor: crosshair; }
 .cadastre-section { flex-shrink: 0; border-top: 1px solid var(--line); overflow: auto; max-height: 55%; }
 .layer-form { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .layer-form input, .layer-form select { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; background: #fff; color: var(--ink); font-size: 10px; }
@@ -194,9 +199,25 @@ td.num { text-align: right; font-family: "DM Mono",monospace; white-space: nowra
 .cadastre-detail span { color: #63738a; font-size: 10px; }
 .cadastre-detail strong { overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
 .cadastre-attribution-note { padding: 10px 2px 0; color: var(--muted); font-size: 9px; line-height: 1.6; }
-.cadastre-map .leaflet-container { font: inherit; }
-.cadastre-map .leaflet-control-attribution { font-size: 9px; }
-.cadastre-map .leaflet-popup-content { font-size: 10px; }
+.eva-map { font-family: inherit; background: #e9eef2; }
+.eva-map .eva-attribution { max-width: calc(100% - 8px); white-space: normal; text-align: right; border-radius: 4px; }
+.eva-map .eva-layers-control { right: 48px; }
+.eva-map .eva-layers-control-panel { right: -40px; padding: 10px 12px; border-radius: 8px; }
+.eva-map .eva-layers-control-item { padding: 4px 0; font-size: 12px; }
+.eva-map .eva-layers-control-item input { accent-color: var(--blue); }
+.eva-map :is(.eva-layers-control-toggle, .eva-zoom-control, .eva-tools button) { border-radius: 7px; box-shadow: 0 1px 5px #17223642; }
+.eva-map :is(.eva-layers-control-toggle, .eva-zoom-control button, .eva-tools button) { color: var(--ink); }
+.eva-map .eva-layers-control-toggle[aria-expanded="true"] { background: var(--blue); color: white; }
+/* The map handles drawing and picking, including clicks through a finished contour. */
+:is(.registry-map,.cadastre-map) .eva-shape-hit { pointer-events: none !important; }
+.samara-grid { z-index: 1; pointer-events: none; }
+.samara-tile { position: absolute; top: 0; left: 0; width: 256px; height: 256px; transform-origin: top left; }
+.cadastre-polygons { display: block; width: 100%; height: 100%; }
+.registry-vertex { display: block; width: 16px; height: 16px; border: 2px solid white; border-radius: 50%; background: #d9464d; box-shadow: 0 1px 4px #17223666; cursor: grab; }
+.registry-vertex:active { cursor: grabbing; }
+@media (max-width: 1100px) {
+  .eva-map .eva-scale-control { bottom: 38px; }
+}
 .drone-card { margin-bottom: 16px; }
 .drone-card .section-title { margin-bottom: 12px; }
 .drone-layout { display: grid; grid-template-columns: minmax(0,1.65fr) minmax(230px,.75fr); gap: 17px; align-items: start; }
@@ -310,7 +331,7 @@ td.num { text-align: right; font-family: "DM Mono",monospace; white-space: nowra
 .registry-steps li + li { margin-top: 4px; }
 .registry-note { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .registry-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: end; }
-.registry-map { height: clamp(320px, 52vh, 590px); border: 1px solid var(--line); border-radius: 8px; z-index: 1; background: #e5ebee; }
+.registry-map { height: clamp(320px, 52vh, 590px); border: 1px solid var(--line); border-radius: 8px; z-index: 1; overflow: hidden; background: #e5ebee; }
 .registry-open { text-align: left; white-space: normal; }
 .registry-fields summary { cursor: pointer; padding-block: 6px; }
 .registry-fields label[hidden] { display: none; }

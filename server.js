@@ -1,6 +1,7 @@
 "use strict";
 
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
+const { promisify } = require("node:util");
 const crypto = require("node:crypto");
 const dns = require("node:dns").promises;
 const fs = require("node:fs");
@@ -32,12 +33,14 @@ const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const RESULT_DIR = path.join(DATA_DIR, "results");
 const DB_PATH = path.join(DATA_DIR, "inspection.sqlite3");
 const MODEL_PATH = path.resolve(process.env.YOLO_MODEL_PATH || path.join(ROOT, "models", "type_cls_v2", "best.pt"));
-const DEFAULT_SEGMENT_MODEL = path.join(ROOT, "models", "detector_strong", "best.pt");
 const SEGMENT_MODEL_PATH = process.env.YOLO_SEGMENT_MODEL_PATH
   ? path.resolve(process.env.YOLO_SEGMENT_MODEL_PATH)
-  : (fs.existsSync(DEFAULT_SEGMENT_MODEL) ? DEFAULT_SEGMENT_MODEL : null);
+  : ["waste_yolov8", "detector_strong"].map(name => path.join(ROOT, "models", name, "best.pt"))
+    .find(file => fs.existsSync(file)) ?? null;
 const WORKER_PATH = path.join(ROOT, "yolo_worker.py");
 const PYTHON = process.env.PYTHON_EXECUTABLE || (process.platform === "win32" ? "py" : "python3");
+const PYTHON_ARGS = process.platform === "win32" && /^py(?:\.exe)?$/i.test(path.basename(PYTHON)) ? ["-3"] : [];
+const execFileAsync = promisify(execFile);
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"]);
 const ARCHIVE_EXTENSIONS = new Set([".zip"]);
@@ -625,12 +628,40 @@ let workerProcess = null;
 let workerCurrentJob = null;
 let workerStdoutBuffer = "";
 
-function getWorkerProcess() {
-  if (workerProcess && !workerProcess.killed) return workerProcess;
-  const useLauncher = process.platform === "win32" && /^py(?:\.exe)?$/i.test(path.basename(PYTHON));
-  const args = [...(useLauncher ? ["-3"] : []), WORKER_PATH];
+function workerEnvironment() {
   const env = { ...process.env, PYTHONIOENCODING: "utf-8" };
   delete env.DATABASE_URL;
+  return env;
+}
+
+function modelLabel(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  const name = path.basename(file, path.extname(file));
+  return name === "best" ? path.basename(path.dirname(file)) || name : name;
+}
+
+let deviceCheck = null;
+let deviceResult = null;
+async function getAnalysisDevice(refresh) {
+  // Loading PyTorch is expensive. Share one probe across all users, including manual refreshes.
+  if (deviceCheck) return deviceCheck;
+  const ttl = refresh || !deviceResult?.device ? 5000 : 60000;
+  if (deviceResult && Date.now() - deviceResult.checked_at < ttl) return deviceResult;
+  deviceCheck = execFileAsync(PYTHON, [...PYTHON_ARGS, path.join(ROOT, "training_environment.py")], {
+    cwd: ROOT, env: workerEnvironment(), windowsHide: true, timeout: 30000, maxBuffer: 65536,
+  }).then(({ stdout }) => JSON.parse(stdout))
+    .catch(() => ({ device: null }))
+    .then(info => {
+      deviceResult = { ...info, checked_at: Date.now() };
+      return deviceResult;
+    }).finally(() => { deviceCheck = null; });
+  return deviceCheck;
+}
+
+function getWorkerProcess() {
+  if (workerProcess && !workerProcess.killed) return workerProcess;
+  const args = [...PYTHON_ARGS, WORKER_PATH];
+  const env = workerEnvironment();
   const child = spawn(PYTHON, args, { cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   workerProcess = child;
   child.stdout.setEncoding("utf8");
@@ -1309,19 +1340,11 @@ async function handleRequest(request, response) {
       await serveFile(response, path.join(ROOT, "node_modules", tileModules.get(name)), "index.js");
       return;
     }
-    const leafletAssets = new Map([
-      ["vendor/leaflet.js", "leaflet.js"],
-      ["vendor/leaflet.css", "leaflet.css"],
-      ["vendor/images/layers.png", "images/layers.png"],
-      ["vendor/images/layers-2x.png", "images/layers-2x.png"],
-      ["vendor/images/marker-icon.png", "images/marker-icon.png"],
-      ["vendor/images/marker-icon-2x.png", "images/marker-icon-2x.png"],
-      ["vendor/images/marker-shadow.png", "images/marker-shadow.png"],
-    ]);
-    const leafletAsset = leafletAssets.get(name);
-    if (!leafletAsset) return jsonResponse(response, 404, { error: "Файл не найден." });
-    await serveFile(response, path.join(ROOT, "node_modules", "leaflet", "dist"), leafletAsset, "public, max-age=3600");
-    return;
+    if (name === "vendor/evamaps.js" || name === "vendor/evamaps.css") {
+      await serveFile(response, path.join(ROOT, "node_modules", "@evamaps", "sdk"), path.basename(name), "public, max-age=3600");
+      return;
+    }
+    return jsonResponse(response, 404, { error: "Файл не найден." });
   }
   if (await landfillApi.handle(request, response, pathname, method, actor)) return;
   if (method === "GET" && pathname === "/api/cadastre/layers") {
@@ -1399,6 +1422,13 @@ async function handleRequest(request, response) {
   }
   if (method === "GET" && pathname === "/api/dashboard") {
     jsonResponse(response, 200, await totalsDashboard());
+    return;
+  }
+  if (method === "GET" && pathname === "/api/analysis-device") {
+    const device = await getAnalysisDevice(url.searchParams.get("refresh") === "1");
+    jsonResponse(response, 200, {
+      ...device, model: modelLabel(MODEL_PATH), region_model: modelLabel(SEGMENT_MODEL_PATH),
+    });
     return;
   }
   if (method === "GET" && pathname === "/api/analyses") {
