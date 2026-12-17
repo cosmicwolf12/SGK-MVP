@@ -491,7 +491,7 @@ test("persists ordered YOLO worker events and attributes completion to the uploa
   const deadline = Date.now() + 35000;
   do {
     analysis = await fetchAuthorized(`${baseUrl}/api/analyses/${id}`).then(response => response.json());
-    if (analysis.status !== "processing") break;
+    if (!["queued", "processing"].includes(analysis.status)) break;
     await new Promise(resolve => setTimeout(resolve, 250));
   } while (Date.now() < deadline);
   assert.equal(analysis.status, "completed", analysis.error || stderr);
@@ -671,8 +671,26 @@ test("queues all files in a media upload of more than 20 files", async () => {
   const result = await response.json();
   assert.equal(response.status, 202, JSON.stringify(result));
   assert.deepEqual(result.analyses.map(analysis => analysis.source_name), names);
+  assert.ok(result.analyses.every(analysis => analysis.status === "queued"), "fresh uploads must report the queued state");
   const last = result.analyses.at(-1);
   assert.equal(await fs.readFile(path.join(dataDirectory, "uploads", last.id, last.source_name), "utf8"), names.at(-1));
+});
+
+test("reports queued analyses as active work in the dashboard", async () => {
+  const id = crypto.randomUUID().replaceAll("-", "");
+  const database = await openDatabase(testDbSettings, path.join(dataDirectory, "inspection.sqlite3"));
+  try {
+    await database.run(`INSERT INTO analyses(id,source_name,kind,status,created_at,operator,zone,confidence,created_by)
+      VALUES(?,?,'archive','queued',?,'Оператор','Участок',0.25,?)`,
+    id, "waiting-archive.zip", new Date().toISOString(), otherUsername);
+  } finally { await database.close(); }
+
+  const queued = await fetchAuthorized(`${baseUrl}/api/analyses`).then(result => result.json());
+  assert.equal(queued.find(analysis => analysis.id === id).status, "queued");
+  const dashboard = await fetchAuthorized(`${baseUrl}/api/dashboard`).then(result => result.json());
+  assert.ok(dashboard.totals.processing >= 1, "queued analyses must be counted as active work");
+  const recent = dashboard.recent.find(analysis => analysis.id === id);
+  assert.equal(recent.status, "queued");
 });
 
 test("auth-check returns 204 with a session and 401 without", async () => {

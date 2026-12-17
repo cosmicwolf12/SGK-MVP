@@ -2,7 +2,7 @@ const content = document.querySelector("#page-content");
 const breadcrumb = document.querySelector("#breadcrumb-current");
 const toastRegion = document.querySelector("#toast-region");
 const state = {
-  page: "statistics", view: 0, selectedFiles: [], pollTimer: null, pollInFlight: false,
+  page: "statistics", view: 0, selectedFiles: [], pollTimer: null, pollInFlight: false, pollTick: null,
   destroyCadastreMap: null, trendData: [], logAnalyses: [],
 };
 const pageNames = {
@@ -22,11 +22,20 @@ function escapeHtml(value) {
 }
 
 async function api(url, options = {}) {
-  const response = await fetch(url, options);
-  const type = response.headers.get("content-type") || "";
-  const body = type.includes("application/json") ? await response.json() : null;
-  if (!response.ok) throw new Error(body?.error || `Ошибка запроса (${response.status})`);
-  return body;
+  // Polling GET requests must not hang forever: a stalled fetch would freeze the progress panel.
+  const { timeoutMs = 12000, ...init } = options;
+  const readOnly = !init.method || init.method === "GET";
+  const controller = readOnly ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(url, controller ? { ...init, signal: init.signal || controller.signal } : init);
+    const type = response.headers.get("content-type") || "";
+    const body = type.includes("application/json") ? await response.json() : null;
+    if (!response.ok) throw new Error(body?.error || `Ошибка запроса (${response.status})`);
+    return body;
+  } finally {
+    if (timer) window.clearTimeout(timer);
+  }
 }
 
 function toast(message, kind = "success") {
@@ -76,6 +85,8 @@ function percentage(value) {
 }
 
 function analysisOutcome(item) {
+  if (item.status === "queued") return "Ожидает обработки";
+  if (!item.model_task) return isActiveAnalysis(item) ? "Определение модели" : "—";
   return item.model_task === "classify"
     ? `Кадров с типом: ${item.classified_frame_count}`
     : `Детекций: ${item.detection_count || 0}`;
@@ -84,6 +95,7 @@ function analysisOutcome(item) {
 function statusBadge(status) {
   const labels = {
     completed: ["Завершён", "green"],
+    queued: ["В очереди", "gray"],
     processing: ["В работе", "blue"],
     failed: ["Ошибка", "red"],
     stopping: ["Остановка", "amber"],
@@ -189,8 +201,8 @@ function analysisTable(rows) {
   return `<div class="table-wrap"><table><thead><tr><th>ФАЙЛ</th><th>ТИП</th><th>СТАТУС</th><th>КАДРЫ</th><th>РЕЗУЛЬТАТ</th><th>ДАТА</th><th></th></tr></thead><tbody>
     ${rows.map(item => `<tr>
       <td><strong>${escapeHtml(item.source_name)}</strong><div class="report-card-meta">${escapeHtml(item.zone || "Не указан")} · ${escapeHtml(item.operator || "Оператор")}</div></td>
-      <td>${item.kind === "archive" ? "Фотоархив · " + item.source_file_count + " фото" : item.kind === "image" ? "Фото" : item.kind === "stream" ? "Поток" : "Видео"}</td>
-      <td>${statusBadge(item.status)}</td><td>${item.frame_count || 0}</td><td>${analysisOutcome(item)}</td>
+      <td>${item.kind === "archive" ? "Фотоархив · " + item.source_file_count + " фото" : item.kind === "image" ? "Фото" : item.kind === "stream" ? "Поток" : item.kind === "drive" ? "Google Drive" : "Видео"}</td>
+      <td>${statusBadge(item.status)}</td><td>${item.frame_count || 0}${item.kind === "archive" && item.source_file_count ? `/${item.source_file_count}` : ""}</td><td>${analysisOutcome(item)}</td>
       <td>${formatDate(item.created_at)}</td><td>${openReportButton(item)} ${item.status === "completed" ? `<button class="btn" data-details="${escapeHtml(item.id)}">Детали</button>` : ""}</td>
     </tr>`).join("")}</tbody></table></div>`;
 }
@@ -220,7 +232,7 @@ function initAnalysisDevice() {
     button.disabled = true;
     info.textContent = "Проверяем видеокарту сервера…";
     try {
-      const result = await api(`/api/analysis-device${refresh ? "?refresh=1" : ""}`);
+      const result = await api(`/api/analysis-device${refresh ? "?refresh=1" : ""}`, { timeoutMs: 45000 });
       if (!panel.isConnected) return;
       if (!result?.device) {
         info.textContent = "Не удалось определить устройство анализа. Повторите проверку.";
@@ -301,14 +313,48 @@ async function renderUpload() {
   if (analyses.some(isActiveAnalysis)) startPolling();
 }
 
+function elapsedLabel(item) {
+  const started = Date.parse(item.created_at);
+  if (!Number.isFinite(started)) return "";
+  const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function archiveTotal(item) {
+  const total = Number(item.source_file_count);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function jobCountLabel(item) {
+  const done = Math.max(0, Number(item.frame_count) || 0);
+  const active = isActiveAnalysis(item);
+  if (item.status === "queued") return "Ожидает свободного воркера";
+  if (item.kind === "drive" && active && !done) return "Скачивание файла из Google Drive…";
+  if (item.kind === "archive") {
+    const total = archiveTotal(item);
+    if (!total) return `${done} фото обработано`;
+    const percent = Math.round((Math.min(done, total) / total) * 100);
+    if (done) return `${done} из ${total} фото · ${percent}%`;
+    return active ? `Подготовка модели · 0 из ${total} фото` : `0 из ${total} фото`;
+  }
+  return `${done} кадров`;
+}
+
+function jobProgressMarkup(item) {
+  const total = item.kind === "archive" ? archiveTotal(item) : 0;
+  if (!total) return "";
+  const done = Math.min(Math.max(0, Number(item.frame_count) || 0), total);
+  const percent = Math.round((done / total) * 100);
+  return `<div class="job-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" aria-valuetext="${done} из ${total} фото"><div class="job-progress-track"><div style="width:${percent}%"></div></div></div>`;
+}
+
 function jobMarkup(item) {
-  const stop = item.status === "processing" || item.status === "stopping"
+  const active = isActiveAnalysis(item);
+  const stop = active
     ? `<button class="btn btn-danger" data-stop="${escapeHtml(item.id)}">Остановить</button>` : "";
   const report = openReportButton(item);
-  const count = item.kind === "archive"
-    ? `${item.frame_count || 0}/${item.source_file_count} фото обработано`
-    : `${item.frame_count || 0} кадров`;
-  return `<div class="progress-item"><div style="min-width:0"><strong>${escapeHtml(item.source_name)}</strong><br><small>${count} · ${analysisOutcome(item)} ${item.error ? `· ${escapeHtml(item.error)}` : ""}</small></div><div style="display:flex;gap:6px;align-items:center">${statusBadge(item.status)}${report}${stop}</div></div>`;
+  const timer = active ? ` · ${elapsedLabel(item)}` : "";
+  return `<div class="progress-item"><div style="min-width:0;flex:1"><strong>${escapeHtml(item.source_name)}</strong><br><small>${jobCountLabel(item)} · ${analysisOutcome(item)}${timer}${item.error ? ` · ${escapeHtml(item.error)}` : ""}</small>${jobProgressMarkup(item)}</div><div style="display:flex;gap:6px;align-items:center">${statusBadge(item.status)}${report}${stop}</div></div>`;
 }
 
 async function submitFiles(event) {
@@ -349,12 +395,20 @@ async function submitStream(event) {
 }
 
 function isActiveAnalysis(item) {
-  return item.status === "processing" || item.status === "stopping";
+  return item.status === "queued" || item.status === "processing" || item.status === "stopping";
+}
+
+const POLL_INTERVAL_MS = 1000;
+
+function stopPolling() {
+  if (state.pollTimer) window.clearInterval(state.pollTimer);
+  state.pollTimer = null;
+  state.pollTick = null;
 }
 
 function startPolling() {
   if (state.pollTimer) return;
-  state.pollTimer = window.setInterval(async () => {
+  state.pollTick = async () => {
     if (state.pollInFlight) return;
     state.pollInFlight = true;
     try {
@@ -363,19 +417,26 @@ function startPolling() {
       else if (state.page === "statistics") await renderStatistics();
       else if (state.page === "logs") await renderLogs(analyses);
       if (!analyses.some(isActiveAnalysis)) {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
+        stopPolling();
         toast("Очередь анализа завершена.");
       }
     } catch (error) {
-      toast(error.message, "error");
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
+      // One failed request must not stop progress updates for the rest of the queue.
+      console.error("Не удалось обновить состояние анализа:", error);
     } finally {
       state.pollInFlight = false;
     }
-  }, 2500);
+  };
+  state.pollTimer = window.setInterval(() => void state.pollTick?.(), POLL_INTERVAL_MS);
+  void state.pollTick();
 }
+
+// Browsers throttle timers in background tabs: refresh as soon as the page is visible again.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void state.pollTick?.();
+});
+window.addEventListener("focus", () => void state.pollTick?.());
+window.addEventListener("online", () => void state.pollTick?.());
 
 async function refreshUploadJobs(analyses) {
   const container = document.querySelector("#analysis-jobs");
@@ -434,7 +495,7 @@ function filterReports() {
 
 async function showReport(reportId) {
   const view = state.view;
-  const report = await api(`/api/reports/${encodeURIComponent(reportId)}`);
+  const report = await api(`/api/reports/${encodeURIComponent(reportId)}`, { timeoutMs: 60000 });
   if (view !== state.view) return;
   state.view += 1;
   state.page = "report-detail";
@@ -593,7 +654,7 @@ async function renderLogs(analyses) {
     ${heading("Логи анализа", "Состояние задач, число обработанных кадров и результаты модели.")}
     <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Загрузить медиа</button></div>
       ${deviceMarkup()}
-      <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
+      <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="queued">В очереди</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
       <div id="analysis-table"><div class="loading">Загружаю…</div></div>
     </div>
       <div class="card card-pad" style="margin-top:14px"><div class="section-title"><h2>Журнал событий</h2><small>События вашей учётной записи</small></div><div id="event-log"><div class="loading">Загружаю…</div></div></div>`;

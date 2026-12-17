@@ -712,10 +712,10 @@ function runWorkerJob(config, handlers) {
   return child;
 }
 
-function insertAnalysis(connection, { id, sourceName, kind, conf, operator, zone, actor, sourceFileCount = 1 }) {
+function insertAnalysis(connection, { id, sourceName, kind, conf, operator, zone, actor, sourceFileCount = 1, status = "queued" }) {
   return connection.run(`INSERT INTO analyses
     (id,source_name,kind,status,created_at,operator,zone,confidence,source_file_count,created_by)
-    VALUES(?,?,?,'processing',?,?,?,?,?,?)`, id, sourceName, kind, nowIso(), operator, zone, conf, sourceFileCount, actor);
+    VALUES(?,?,?,?,?,?,?,?,?,?)`, id, sourceName, kind, status, nowIso(), operator, zone, conf, sourceFileCount, actor);
 }
 
 function enqueueJob(job) {
@@ -732,9 +732,15 @@ async function processQueue() {
       const job = jobs.shift();
       if (job.cancelled) continue;
       activeJobs.get(job.id).started = true;
+      // The row is created as "queued": flip it to "processing" only when the worker is free,
+      // otherwise a waiting archive would look like a running job stuck at 0 processed photos.
+      await db.run("UPDATE analyses SET status='processing' WHERE id=? AND status='queued'", job.id)
+        .catch(error => console.error(`Could not mark analysis ${job.id} as processing:`, error.code || error.message));
       jobInProgress = processJob(job);
       await jobInProgress;
     }
+  } catch (error) {
+    console.error("Analysis queue stopped:", error.code || error.message);
   } finally {
     workerBusy = false;
     jobInProgress = null;
@@ -952,7 +958,7 @@ async function totalsDashboard() {
   const [totals, recent, classes, wasteTypes, daily] = await Promise.all([
     db.get(`SELECT COUNT(*) analyses,
     SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed,
-    SUM(CASE WHEN status IN ('processing','stopping') THEN 1 ELSE 0 END) processing,
+    SUM(CASE WHEN status IN ('queued','processing','stopping') THEN 1 ELSE 0 END) processing,
     SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed,
     COALESCE(SUM(detection_count),0) detections,COALESCE(SUM(frame_count),0) frames,
     SUM(CASE WHEN model_task='classify' THEN 1 ELSE 0 END) waste_analyses,
@@ -1493,7 +1499,7 @@ async function handleRequest(request, response) {
       committed = true;
       for (const job of batch) enqueueJob(job);
       jsonResponse(response, 202, { analyses: batch.map(job => ({
-        id: job.id, source_name: job.sourceName, status: "processing", kind: job.kind,
+        id: job.id, source_name: job.sourceName, status: "queued", kind: job.kind,
         source_file_count: job.sourceFileCount,
       })) });
     } catch (error) {
@@ -1526,7 +1532,7 @@ async function handleRequest(request, response) {
         id, sourceName, kind, source: streamUrl, conf: settings.conf, imgsz: settings.imgsz,
         actor,
       });
-      jsonResponse(response, 202, { analyses: [{ id, source_name: sourceName, status: "processing", kind }] });
+      jsonResponse(response, 202, { analyses: [{ id, source_name: sourceName, status: "queued", kind }] });
     } catch (error) {
       if (error.databaseError) throw error;
       jsonResponse(response, 400, { error: error.message });
@@ -1555,7 +1561,7 @@ async function handleRequest(request, response) {
     }
     await db.transaction(async tx => {
       if (queuedStop) await tx.run("UPDATE analyses SET status='failed',error='Анализ отменён до запуска.' WHERE id=?", match[1]);
-      else await tx.run("UPDATE analyses SET status='stopping' WHERE id=? AND status='processing'", match[1]);
+      else await tx.run("UPDATE analyses SET status='stopping' WHERE id=? AND status IN ('queued','processing')", match[1]);
       await logActivity(actor, "info", "Запрошена остановка анализа", match[1], tx);
     });
     active.child?.kill();
@@ -1724,7 +1730,7 @@ async function startServer() {
     });
     await db.transaction(async tx => {
       const stale = await tx.all(`UPDATE analyses SET status='failed',error='Сервер был перезапущен во время анализа.'
-        WHERE status IN ('processing','stopping') RETURNING id,created_by`);
+        WHERE status IN ('queued','processing','stopping') RETURNING id,created_by`);
       for (const row of stale) {
         await logActivity(row.created_by, "error", "Задача завершена: Node.js сервер перезапустился.", row.id, tx);
       }

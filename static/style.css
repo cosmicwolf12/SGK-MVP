@@ -112,6 +112,9 @@ td strong { color: var(--ink); font-weight: 700; }
 .progress-item { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 10px; background: #f6f8fb; border-radius: 6px; }
 .progress-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .progress-item small { color: var(--muted); font-size: 9px; }
+.job-progress { margin-top: 7px; }
+.job-progress-track { height: 5px; overflow: hidden; border-radius: 8px; background: #e4e9f1; }
+.job-progress-track div { width: 0; height: 100%; border-radius: inherit; background: var(--blue); transition: width .25s linear; }
 .analysis-panel { padding: 17px; }
 .analysis-device { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--page); }
 .device-info { flex: 1 1 220px; min-width: 0; display: grid; gap: 5px; font-size: 11px; overflow-wrap: anywhere; }
