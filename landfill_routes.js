@@ -104,6 +104,19 @@ function renderPdf(response, card, font, directory) {
   doc.text(`Тип отходов (по карточке): ${card.waste_type || "не указан"}`);
   if (card.assignee) doc.text(`Ответственный: ${card.assignee} · срок: ${card.due_on}`);
   if (card.resolved_at) doc.text(`Ликвидация зафиксирована: ${card.resolved_at.slice(0, 10)}`);
+  for (const stage of card.stages) {
+    doc.moveDown(0.4).text(`Этап: ${stage.name} · ${stage.start_on || '—'} — ${stage.due_on || '—'}`);
+    doc.text(`Ответственный: ${stage.assignee || 'не назначен'} · ${stage.status === 'completed' ? 'Завершён' : stage.status === 'in_progress' ? 'В работе' : 'Запланирован'}`);
+    if (stage.notes) doc.text(stage.notes);
+  }
+  for (const material of card.materials) {
+    doc.moveDown(0.4).text(`Обследование: ${material.captured_on} · ${material.source_name}`);
+    doc.text(`Назначение: ${{ baseline: 'Исходное состояние', intermediate: 'Промежуточное обследование', follow_up: 'Контроль после ликвидации' }[material.kind]}`);
+    const stage = card.stages.find(s => s.id === material.stage_id);
+    if (stage) doc.text(`Этап: ${stage.name}`);
+    if (material.report_number) doc.text(`Отчёт: ${material.report_number}`);
+    if (material.notes) doc.text(material.notes);
+  }
   if (card.cadastre) {
     doc.moveDown(0.5).text(`Кадастр: ${f.format(card.cadastre.covered_m2)} м² уникального покрытия, ${card.cadastre.parcels.length} пересечений.`);
     for (const parcel of card.cadastre.parcels.slice(0, 12)) doc.text(`• ${parcel.cadastral_number} — ${f.format(parcel.area_m2)} м²`);
@@ -174,14 +187,19 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
   async function detail(id) {
     const row = await getCase(db, id);
     const { polygon_json, cadastre_json, volume_json, dsm_rel: _dsm, ...fields } = row;
-    const [surveys, events] = await Promise.all([
-      db.all(`SELECT s.id,s.kind,s.captured_on,s.notes,s.media_type,s.source_name,s.preview_json,s.created_by,
-        s.analysis_id,a.source_name AS analysis_name FROM landfill_surveys s LEFT JOIN analyses a ON a.id=s.analysis_id
+    const [surveys, events, stages, materials] = await Promise.all([
+      db.all(`SELECT s.id,COALESCE(NULLIF(s.evidence_role,''),s.kind) AS kind,s.stage_id,s.captured_on,s.notes,s.media_type,s.source_name,s.preview_json,s.created_by,
+        s.analysis_id,a.source_name AS analysis_name,r.id AS report_id FROM landfill_surveys s LEFT JOIN analyses a ON a.id=s.analysis_id
+        LEFT JOIN reports r ON r.analysis_id=a.id
         WHERE s.landfill_id=? ORDER BY s.captured_on,s.created_at,s.id`, id),
       db.all("SELECT id,created_at,actor_username,action,message FROM landfill_events WHERE landfill_id=? ORDER BY id DESC LIMIT 100", id),
+      db.all("SELECT * FROM landfill_stages WHERE landfill_id=? ORDER BY COALESCE(start_on,due_on,'9999'),created_at,id", id),
+      db.all(`SELECT m.*,a.source_name,a.status,a.frame_count,r.id AS report_id,r.report_number
+        FROM landfill_materials m JOIN analyses a ON a.id=m.analysis_id LEFT JOIN reports r ON r.analysis_id=a.id
+        WHERE m.landfill_id=? ORDER BY m.captured_on,m.created_at,m.id`, id),
     ]);
     return {
-      ...fields, polygon: parse(polygon_json), cadastre: parse(cadastre_json), volume: parse(volume_json), events,
+      ...fields, polygon: parse(polygon_json), cadastre: parse(cadastre_json), volume: parse(volume_json), events, stages, materials,
       surveys: surveys.map(({ preview_json, ...survey }) => ({ ...survey, preview: parse(preview_json),
         preview_url: `/api/landfills/${id}/surveys/${survey.id}/preview` })),
     };
@@ -191,6 +209,59 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
     const body = await readJson(request);
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new LandfillError("Ожидался объект JSON.");
     return body;
+  }
+
+  async function materialContext(tx, id, body) {
+    requireEditable(await getCase(tx, id, true));
+    const stageId = body.stage_id || null;
+    if (stageId && (!CASE_ID.test(stageId) || !await tx.get("SELECT id FROM landfill_stages WHERE id=? AND landfill_id=?", stageId, id))) {
+      throw new LandfillError("Этап не принадлежит этому объекту.");
+    }
+    const kind = body.kind || "intermediate";
+    if (!["baseline", "intermediate", "follow_up"].includes(kind)) throw new LandfillError("Выберите назначение обследования.");
+    const captured = calendarDate(body.captured_on, "Дата съёмки");
+    if (captured > dateNow().slice(0, 10)) throw new LandfillError("Дата съёмки не может быть в будущем.");
+    return { stageId, kind, captured, notes: text(body.notes, "Комментарий", 1000) };
+  }
+
+  async function linkAnalysis(tx, id, analysisId, body, actor, pending = false) {
+    const context = await materialContext(tx, id, body);
+    const analysis = CASE_ID.test(analysisId || "") && await tx.get("SELECT id,status FROM analyses WHERE id=?", analysisId);
+    if (!analysis || (!pending && analysis.status !== "completed")) throw new LandfillError("Выберите завершённый анализ или отчёт.");
+    if (await tx.get("SELECT id FROM landfill_materials WHERE landfill_id=? AND analysis_id=?", id, analysisId)) {
+      throw new LandfillError("Этот анализ уже прикреплён к объекту.", 409);
+    }
+    await tx.run(`INSERT INTO landfill_materials(id,landfill_id,analysis_id,stage_id,kind,captured_on,notes,created_at,created_by)
+      VALUES(?,?,?,?,?,?,?,?,?)`, idFor(), id, analysisId, context.stageId, context.kind, context.captured, context.notes, dateNow(), actor);
+    await tx.run("UPDATE landfills SET updated_at=? WHERE id=?", dateNow(), id);
+    await event(tx, id, actor, "material", `${pending ? "Назначен новый" : "Прикреплён готовый"} анализ. Дата съёмки: ${context.captured}.`);
+  }
+
+  async function linkSubmission(tx, analysisId, body, actor) {
+    if (!body.landfill_id) return;
+    if (!CASE_ID.test(body.landfill_id)) throw new LandfillError("Выберите объект реестра.");
+    await linkAnalysis(tx, body.landfill_id, analysisId, { ...body, kind: body.evidence_kind || "intermediate" }, actor, true);
+  }
+
+  async function saveStage(tx, id, stageId, body, actor) {
+    requireEditable(await getCase(tx, id, true));
+    if (stageId && !await tx.get("SELECT id FROM landfill_stages WHERE id=? AND landfill_id=?", stageId, id)) {
+      throw new LandfillError("Этап не найден.", 404);
+    }
+    const name = text(body.name, "Название этапа", 160, true);
+    const start = body.start_on ? calendarDate(body.start_on, "Начало этапа") : null;
+    const due = body.due_on ? calendarDate(body.due_on, "Срок этапа") : null;
+    if (start && due && due < start) throw new LandfillError("Срок этапа не может быть раньше начала.");
+    const status = body.status || "planned";
+    if (!["planned", "in_progress", "completed"].includes(status)) throw new LandfillError("Некорректный статус этапа.");
+    const assignee = text(body.assignee, "Ответственный", 120);
+    const notes = text(body.notes, "Примечание", 1000);
+    if (stageId) await tx.run(`UPDATE landfill_stages SET name=?,start_on=?,due_on=?,status=?,assignee=?,notes=? WHERE id=? AND landfill_id=?`,
+      name, start, due, status, assignee, notes, stageId, id);
+    else await tx.run(`INSERT INTO landfill_stages(id,landfill_id,name,start_on,due_on,status,assignee,notes,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+      idFor(), id, name, start, due, status, assignee, notes, dateNow());
+    await tx.run("UPDATE landfills SET updated_at=? WHERE id=?", dateNow(), id);
+    await event(tx, id, actor, "stage", `Этап «${name}»: ${status === "completed" ? "завершён" : status === "in_progress" ? "в работе" : "запланирован"}.`);
   }
 
   async function workflow(id, actor, body) {
@@ -216,9 +287,13 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
         }
         case "resolve": {
           if (row.status !== "in_progress") throw new LandfillError("Объект должен быть в работе.", 409);
-          const repeat = await tx.get(`SELECT s.id,s.captured_on FROM landfill_surveys s
+          const repeat = await tx.get(`WITH evidence AS (
+              SELECT id,landfill_id,COALESCE(NULLIF(evidence_role,''),kind) AS kind,captured_on,created_at FROM landfill_surveys
+              UNION ALL SELECT m.id,m.landfill_id,m.kind,m.captured_on,m.created_at FROM landfill_materials m
+                JOIN analyses a ON a.id=m.analysis_id WHERE a.status='completed'
+            ) SELECT s.id,s.captured_on FROM evidence s
             WHERE s.landfill_id=? AND s.kind='follow_up' AND EXISTS (
-              SELECT 1 FROM landfill_surveys b WHERE b.landfill_id=s.landfill_id AND b.kind='baseline' AND b.captured_on<s.captured_on
+              SELECT 1 FROM evidence b WHERE b.landfill_id=s.landfill_id AND b.kind='baseline' AND b.captured_on<s.captured_on
             ) ORDER BY s.captured_on DESC,s.created_at DESC,s.id DESC LIMIT 1`, id);
           if (!repeat) throw new LandfillError("Добавьте исходную съёмку и повторную съёмку с более поздней датой.", 409);
           const note = text(body.note, "Результат выезда", 600, true);
@@ -268,7 +343,7 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
       if (!ortho && !PHOTO.has(extension)) throw new LandfillError("Нужен ортофотоплан GeoTIFF или фотография JPG/PNG.");
       if (!ortho && (await fsp.stat(file.path)).size > 16 * 1024 * 1024) throw new LandfillError("Фото превышает 16 МБ.", 413);
       const kind = fields.kind;
-      if (!["baseline", "follow_up"].includes(kind)) throw new LandfillError("Укажите тип съёмки.");
+      if (!["baseline", "intermediate", "follow_up"].includes(kind)) throw new LandfillError("Укажите назначение обследования.");
       const captured = calendarDate(fields.captured_on, "Дата съёмки");
       if (captured > dateNow().slice(0, 10)) throw new LandfillError("Дата съёмки не может быть в будущем.");
       const analysisId = fields.analysis_id || null;
@@ -284,6 +359,7 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
       try {
         await db.transaction(async tx => {
           requireEditable(await getCase(tx, id, true));
+          const context = await materialContext(tx, id, fields);
           const { n } = await tx.get("SELECT count(*) AS n FROM landfill_surveys WHERE landfill_id=?", id);
           if (n >= MAX_SURVEYS) throw new LandfillError(`Не более ${MAX_SURVEYS} съёмок на карточку.`, 409);
           if (analysisId && !await tx.get("SELECT id FROM analyses WHERE id=? AND status='completed'", analysisId)) {
@@ -293,11 +369,11 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
           await fsp.rename(temporary, final);
           promoted = true;
           await tx.run(`INSERT INTO landfill_surveys(id,landfill_id,analysis_id,kind,captured_on,notes,media_type,source_name,
-            source_rel,preview_rel,preview_json,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, survey, id,
-          analysisId, kind, captured, notes, ortho ? "orthophoto" : "photo", file.filename, `${survey}/${sourceName}`,
-          `${survey}/preview.png`, JSON.stringify(meta), dateNow(), actor);
+            source_rel,preview_rel,preview_json,created_at,created_by,stage_id,evidence_role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, survey, id,
+          analysisId, kind === "follow_up" ? "follow_up" : "baseline", captured, notes, ortho ? "orthophoto" : "photo", file.filename, `${survey}/${sourceName}`,
+          `${survey}/preview.png`, JSON.stringify(meta), dateNow(), actor, context.stageId, kind);
           await tx.run("UPDATE landfills SET updated_at=? WHERE id=?", dateNow(), id);
-          await event(tx, id, actor, "survey", `${kind === "baseline" ? "Исходная" : "Повторная"} съёмка добавлена: ${captured}.`);
+          await event(tx, id, actor, "survey", `Материал обследования добавлен: ${captured}.`);
         });
       } catch (error) {
         if (promoted) await fsp.rm(final, { recursive: true, force: true });
@@ -346,11 +422,21 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
   }
 
   async function handle(request, response, pathname, method, actor) {
-    if (pathname !== "/api/landfills" && !pathname.startsWith("/api/landfills/")) return false;
+    if (pathname !== "/api/landfill-materials" && pathname !== "/api/landfills" && !pathname.startsWith("/api/landfills/")) return false;
     try {
+      if (pathname === "/api/landfill-materials" && method === "GET") {
+        jsonResponse(response, 200, await db.all(`SELECT m.analysis_id,m.landfill_id,l.name AS landfill_name,m.stage_id,s.name AS stage_name,m.captured_on,m.kind
+          FROM landfill_materials m JOIN landfills l ON l.id=m.landfill_id LEFT JOIN landfill_stages s ON s.id=m.stage_id
+          UNION SELECT v.analysis_id,v.landfill_id,l.name AS landfill_name,v.stage_id,s.name AS stage_name,v.captured_on,
+            COALESCE(NULLIF(v.evidence_role,''),v.kind) AS kind
+          FROM landfill_surveys v JOIN landfills l ON l.id=v.landfill_id LEFT JOIN landfill_stages s ON s.id=v.stage_id
+          WHERE v.analysis_id IS NOT NULL`));
+        return true;
+      }
       if (pathname === "/api/landfills" && method === "GET") {
         jsonResponse(response, 200, await db.all(`SELECT id,name,status,waste_type,assignee,due_on,area_m2,center_lat,center_lon,
-          updated_at,confirmed_at,(SELECT count(*) FROM landfill_surveys s WHERE s.landfill_id=l.id) AS survey_count
+          polygon_json,updated_at,confirmed_at,((SELECT count(*) FROM landfill_surveys s WHERE s.landfill_id=l.id)
+            + (SELECT count(*) FROM landfill_materials m WHERE m.landfill_id=l.id)) AS survey_count
           FROM landfills l ORDER BY updated_at DESC,id DESC LIMIT 300`));
         return true;
       }
@@ -398,6 +484,16 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
           await event(tx, id, actor, "contour", `Сохранён контур черновика: ${Math.round(area_m2)} м².`);
         });
       } else if (action === "workflow" && method === "POST") await workflow(id, actor, await jsonObject(request));
+      else if (action === "materials" && method === "POST") {
+        const body = await jsonObject(request);
+        await db.transaction(tx => linkAnalysis(tx, id, body.analysis_id, body, actor));
+      } else if (action === "stages" && method === "POST") {
+        const body = await jsonObject(request);
+        await db.transaction(tx => saveStage(tx, id, null, body, actor));
+      } else if (/^stages\/[a-f0-9]{32}$/.test(action || "") && method === "PATCH") {
+        const body = await jsonObject(request);
+        await db.transaction(tx => saveStage(tx, id, action.split("/")[1], body, actor));
+      }
       else if (action === "surveys" && method === "POST") await addSurvey(request, id, actor);
       else if (action === "volume" && method === "POST") await addVolume(request, id, actor);
       else if (action === "cadastre" && method === "POST") {
@@ -458,7 +554,7 @@ function createLandfillApi({ db, root, dataDir, python, parseMultipart, moveFile
     return true;
   }
 
-  return { handle };
+  return { handle, linkSubmission };
 }
 
 module.exports = { createLandfillApi };

@@ -97,6 +97,8 @@ async function openPostgres(url) {
         ADD COLUMN IF NOT EXISTS region_model_name TEXT,
         ADD COLUMN IF NOT EXISTS classified_frame_count INTEGER NOT NULL DEFAULT 0`);
       await tx.run("ALTER TABLE classifications ADD COLUMN IF NOT EXISTS regions_json TEXT");
+      await tx.run("ALTER TABLE landfill_surveys ADD COLUMN IF NOT EXISTS stage_id TEXT REFERENCES landfill_stages(id) ON DELETE SET NULL");
+      await tx.run("ALTER TABLE landfill_surveys ADD COLUMN IF NOT EXISTS evidence_role TEXT NOT NULL DEFAULT ''");
       await tx.run(indexes);
     });
   } catch (error) {

@@ -4,12 +4,13 @@ const toastRegion = document.querySelector("#toast-region");
 const state = {
   page: "statistics", view: 0, selectedFiles: [], pollTimer: null, pollInFlight: false, pollTick: null,
   destroyCadastreMap: null, trendData: [], logAnalyses: [],
+  context: {}, materialLinks: [],
 };
 const pageNames = {
   statistics: "СТАТИСТИКА",
   landfills: "РЕЕСТР СВАЛОК",
   map: "КАДАСТРОВАЯ КАРТА",
-  upload: "ЗАГРУЗКА МЕДИА",
+  upload: "АНАЛИЗ МАТЕРИАЛОВ",
   logs: "ЛОГИ АНАЛИЗА",
   "admin-logs": "ЛОГИ ПОЛЬЗОВАТЕЛЕЙ",
   reports: "ОТЧЁТЫ",
@@ -46,11 +47,13 @@ function toast(message, kind = "success") {
   window.setTimeout(() => item.remove(), 4800);
 }
 
-function setPage(page) {
+function setPage(page, context = {}) {
   window.destroyLandfillMap?.();
   state.destroyCadastreMap?.();
   state.destroyCadastreMap = null;
   state.page = page;
+  state.context = context;
+  state.selectedFiles = [];
   const view = ++state.view;
   document.querySelectorAll(".nav-item").forEach(button => {
     button.classList.toggle("active", button.dataset.page === page);
@@ -107,9 +110,9 @@ function statusBadge(status) {
 function openReportButton(analysis) {
   if (analysis.status !== "completed") return "";
   if (analysis.report_id) {
-    return `<button class="btn" data-open-report="${escapeHtml(analysis.report_id)}">Открыть отчёт</button>`;
+    return `<button class="btn" data-open-report="${escapeHtml(analysis.report_id)}">Открыть отчёт</button><button class="btn" data-attach-analysis="${escapeHtml(analysis.id)}">К объекту</button>`;
   }
-  return `<button class="btn" data-create-report="${escapeHtml(analysis.id)}">Создать отчёт</button>`;
+  return `<button class="btn" data-create-report="${escapeHtml(analysis.id)}">Создать отчёт</button><button class="btn" data-attach-analysis="${escapeHtml(analysis.id)}">К объекту</button>`;
 }
 
 function drawTrend(canvas, data) {
@@ -200,7 +203,7 @@ function analysisTable(rows) {
   if (!rows.length) return `<div class="empty-inline">Анализов пока нет. Загрузите фото или видео, чтобы начать.</div>`;
   return `<div class="table-wrap"><table><thead><tr><th>ФАЙЛ</th><th>ТИП</th><th>СТАТУС</th><th>КАДРЫ</th><th>РЕЗУЛЬТАТ</th><th>ДАТА</th><th></th></tr></thead><tbody>
     ${rows.map(item => `<tr>
-      <td><strong>${escapeHtml(item.source_name)}</strong><div class="report-card-meta">${escapeHtml(item.zone || "Не указан")} · ${escapeHtml(item.operator || "Оператор")}</div></td>
+      <td><strong>${escapeHtml(item.source_name)}</strong><div class="report-card-meta">${escapeHtml(item.zone || "Не указан")} · ${escapeHtml(item.operator || "Оператор")}</div>${objectLinksMarkup(item.id)}</td>
       <td>${item.kind === "archive" ? "Фотоархив · " + item.source_file_count + " фото" : item.kind === "image" ? "Фото" : item.kind === "stream" ? "Поток" : item.kind === "drive" ? "Google Drive" : "Видео"}</td>
       <td>${statusBadge(item.status)}</td><td>${item.frame_count || 0}${item.kind === "archive" && item.source_file_count ? `/${item.source_file_count}` : ""}</td><td>${analysisOutcome(item)}</td>
       <td>${formatDate(item.created_at)}</td><td>${openReportButton(item)} ${item.status === "completed" ? `<button class="btn" data-details="${escapeHtml(item.id)}">Детали</button>` : ""}</td>
@@ -262,21 +265,29 @@ function initAnalysisDevice() {
 
 async function renderUpload() {
   const view = state.view;
-  const analyses = await api("/api/analyses");
+  const [analyses, objects, links] = await Promise.all([api("/api/analyses"), api("/api/landfills"), api("/api/landfill-materials")]);
   if (view !== state.view) return;
+  state.materialLinks = links;
   content.innerHTML = `
-    ${heading("Загрузка медиа", "Загрузите фотографии или видео для анализа моделью компьютерного зрения.")}
+    ${heading("Анализ материалов", "Загрузите фото, видео или ZIP → проверьте результат → создайте отчёт и сохраните его в карточке объекта.")}
+    <form id="analysis-context" class="card card-pad object-context registry-section">
+      <div class="section-title"><h2>1. Для какого объекта?</h2><button type="button" class="btn" id="toggle-new-object">+ Новый объект</button></div>
+      <div id="new-upload-object" class="registry-actions" hidden><label class="field">Название объекта<input id="new-object-name" maxlength="160"></label><button type="button" id="create-upload-object" class="btn">Создать карточку</button></div>
+      <div class="registry-form-grid"><label class="field full-width">Объект реестра<select name="landfill_id"><option value="">Пока без привязки — можно прикрепить результат позже</option>${objects.filter(l => !["resolved", "rejected"].includes(l.status)).map(l => `<option value="${l.id}">${escapeHtml(l.name)}</option>`).join("")}</select></label>
+      <div id="analysis-evidence-fields" class="context-fields full-width" hidden>${evidenceFields({ stages: [] })}</div></div>
+      <p id="analysis-object-hint" class="registry-note">Без привязки результат останется в анализах и отчётах.</p>
+    </form>
     <div class="upload-layout">
       <div class="upload-stack">
         <form id="upload-form" class="card card-pad">
-          <label class="dropzone" id="dropzone" for="media-files">
+          <h2>2. Загрузите материалы</h2><label class="dropzone" id="dropzone" for="media-files">
             <span><span class="upload-symbol">⇧</span><strong>Перетащите фото, видео или ZIP-архив</strong><p>В ZIP фотографии ищутся во всех папках и обрабатываются одним заданием с общим отчётом.<br>JPG, PNG, MP4, MOV, AVI, ZIP</p><span class="btn">Выбрать файлы</span>
               <span class="file-list" id="file-list"><span class="empty-inline">Файлы не выбраны</span></span>
             </span>
           </label>
           <input class="file-input" id="media-files" type="file" multiple accept="image/*,video/*,.zip,application/zip">
           <div class="form-grid" style="margin-top:15px">
-            <label class="field">Участок / объект<input name="zone" maxlength="100" placeholder="Например: Сектор A-12"></label>
+            <label class="field">Место съёмки / ориентир<input name="zone" maxlength="100" placeholder="Например: северная часть участка"></label>
             <label class="field">Оператор<input name="operator" maxlength="100" placeholder="Имя оператора"></label>
             <label class="field">Порог уверенности<input name="conf" type="number" min="0" max="1" step="0.05" value="0.25"></label>
             <label class="field">Размер входного кадра<input name="imgsz" type="number" min="64" max="2048" step="32" placeholder="Авто"></label>
@@ -293,7 +304,7 @@ async function renderUpload() {
         </form>
       </div>
       <div class="card analysis-panel">
-        <h2>Анализ ИИ</h2><p>Задачи, последние результаты и быстрый переход к отчёту.</p>
+        <h2>3. Результаты и отчёты</h2><p>После анализа проверьте кадры и создайте отчёт. Если выбран объект, результат уже будет в его карточке.</p>
         ${deviceMarkup()}
         <div id="analysis-jobs" class="progress-list">${analyses.slice(0, 8).map(jobMarkup).join("") || `<div class="empty-inline">Загруженных файлов пока нет.</div>`}</div>
         <div class="section-title" style="margin-top:20px"><h2>Последние результаты</h2><button class="btn" data-nav="logs">Открыть логи</button></div>
@@ -302,6 +313,53 @@ async function renderUpload() {
     </div>`;
 
   initAnalysisDevice();
+  const contextForm = document.getElementById("analysis-context");
+  const objectSelect = contextForm.elements.landfill_id;
+  let selectionVersion = 0;
+  const updateObject = async () => {
+    const version = ++selectionVersion;
+    const id = objectSelect.value;
+    const group = document.getElementById("analysis-evidence-fields");
+    group.hidden = !id;
+    group.querySelectorAll("input,select").forEach(el => { el.disabled = !id; });
+    const submitButtons = [document.querySelector('#upload-form button[type="submit"]'), document.querySelector('#stream-form button[type="submit"]')];
+    submitButtons.forEach(b => { b.disabled = Boolean(id); });
+    document.getElementById("analysis-object-hint").innerHTML = id ? "Загружаю этапы объекта…" : "Без привязки результат останется в анализах и отчётах.";
+    try {
+      const item = id ? await api(lfPath(id)) : null;
+      if (version !== selectionVersion || !contextForm.isConnected) return;
+      contextForm.elements.stage_id.innerHTML = stageOptions(item || { stages: [] }, state.context.stageId);
+      contextForm.elements.stage_id.closest("label").hidden = !item?.stages.length;
+      if (item) {
+        const hasBaseline = [...item.surveys, ...item.materials].some(m => m.kind === "baseline");
+        contextForm.elements.kind.value = state.context.evidenceKind || (hasBaseline ? "intermediate" : "baseline");
+      }
+      document.getElementById("analysis-object-hint").innerHTML = item ? `Новые результаты сохранятся в карточке <button type="button" class="btn btn-small" data-nav="landfills" data-object="${item.id}">${escapeHtml(item.name)}</button>. Дату укажите по фактической съёмке.` : "Без привязки результат останется в анализах и отчётах.";
+      submitButtons.forEach(b => { b.disabled = false; });
+    } catch (error) {
+      if (version !== selectionVersion || !contextForm.isConnected) return;
+      document.getElementById("analysis-object-hint").textContent = error.message;
+      submitButtons.forEach(b => { b.disabled = false; });
+      toast(error.message, "error");
+    }
+  };
+  contextForm.addEventListener("submit", event => event.preventDefault());
+  objectSelect.onchange = () => { state.context.stageId = null; state.context.evidenceKind = null; void updateObject(); };
+  if ([...objectSelect.options].some(o => o.value === state.context.landfillId)) objectSelect.value = state.context.landfillId;
+  await updateObject();
+  if (view !== state.view) return;
+  document.getElementById("toggle-new-object").onclick = () => { document.getElementById("new-upload-object").hidden = !document.getElementById("new-upload-object").hidden; };
+  document.getElementById("create-upload-object").onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const item = await lfJSON("/api/landfills", "POST", { name: document.getElementById("new-object-name").value });
+      state.context = { landfillId: item.id };
+      objectSelect.add(new Option(item.name, item.id)); objectSelect.value = item.id;
+      document.getElementById("new-upload-object").hidden = true;
+      await updateObject(); toast("Карточка создана. Выберите материалы для анализа.");
+    } catch (error) { toast(error.message, "error"); } finally { button.disabled = false; }
+  };
   document.querySelector("#media-files").addEventListener("change", event => setSelectedFiles([...event.target.files]));
   const dropzone = document.querySelector("#dropzone");
   dropzone.addEventListener("dragover", event => { event.preventDefault(); dropzone.classList.add("dragover"); });
@@ -354,7 +412,14 @@ function jobMarkup(item) {
     ? `<button class="btn btn-danger" data-stop="${escapeHtml(item.id)}">Остановить</button>` : "";
   const report = openReportButton(item);
   const timer = active ? ` · ${elapsedLabel(item)}` : "";
-  return `<div class="progress-item"><div style="min-width:0;flex:1"><strong>${escapeHtml(item.source_name)}</strong><br><small>${jobCountLabel(item)} · ${analysisOutcome(item)}${timer}${item.error ? ` · ${escapeHtml(item.error)}` : ""}</small>${jobProgressMarkup(item)}</div><div style="display:flex;gap:6px;align-items:center">${statusBadge(item.status)}${report}${stop}</div></div>`;
+  return `<div class="progress-item"><div style="min-width:0;flex:1"><strong>${escapeHtml(item.source_name)}</strong><br><small>${jobCountLabel(item)} · ${analysisOutcome(item)}${timer}${item.error ? ` · ${escapeHtml(item.error)}` : ""}</small>${jobProgressMarkup(item)}${objectLinksMarkup(item.id)}</div><div class="job-actions">${statusBadge(item.status)}${report}${stop}</div></div>`;
+}
+
+function appendAnalysisContext(formData) {
+  const form = document.getElementById("analysis-context");
+  if (!form.reportValidity()) return false;
+  for (const [key, value] of new FormData(form)) formData.set(key === "kind" ? "evidence_kind" : key, value);
+  return true;
 }
 
 async function submitFiles(event) {
@@ -362,11 +427,13 @@ async function submitFiles(event) {
   if (!state.selectedFiles.length) return toast("Сначала выберите фото или видео.", "error");
   const form = event.currentTarget;
   const formData = new FormData(form);
+  if (!appendAnalysisContext(formData)) return;
   state.selectedFiles.forEach(file => formData.append("files", file, file.name));
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
     const result = await api("/api/analyses", { method: "POST", body: formData });
+    state.materialLinks = await api("/api/landfill-materials");
     state.selectedFiles = [];
     form.reset();
     if (form.isConnected) setSelectedFiles([]);
@@ -381,10 +448,12 @@ async function submitStream(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const formData = new FormData(form);
+  if (!appendAnalysisContext(formData)) return;
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
     const result = await api("/api/streams", { method: "POST", body: formData });
+    state.materialLinks = await api("/api/landfill-materials");
     const isDriveFile = result.analyses.some(item => item.kind === "drive");
     toast(isDriveFile ? "Файл из Google Drive поставлен в очередь скачивания и анализа." : "Поток подключён, анализ запущен. Нажмите «Остановить» после проверки.");
     startPolling();
@@ -464,8 +533,9 @@ async function stopAnalysis(id) {
 
 async function renderReports() {
   const view = state.view;
-  const reports = await api("/api/reports");
+  const [reports, links] = await Promise.all([api("/api/reports"), api("/api/landfill-materials")]);
   if (view !== state.view) return;
+  state.materialLinks = links;
   content.innerHTML = `
     ${heading("Отчёты", "Сводки по типам мусора и результаты инспекций. Доступен экспорт PDF и JSON.",
       `<button class="btn" data-nav="logs">К анализам →</button>`)}
@@ -477,12 +547,13 @@ async function renderReports() {
 
 function reportCard(item) {
   const waste = item.model_task === "classify";
-  return `<article class="card report-card" data-report-card data-search="${escapeHtml(`${item.report_number} ${item.source_name} ${item.zone}`.toLowerCase())}">
-    <div><div class="report-card-title">${escapeHtml(item.source_name)}</div><div class="report-card-meta">${escapeHtml(item.report_number)} · ${formatDate(item.report_created_at)}${waste ? " · Типы мусора" : ""}</div></div>
+  const objects = state.materialLinks.filter(m => m.analysis_id === item.id).map(m => `${m.landfill_name} ${m.stage_name || ""}`).join(" ");
+  return `<article class="card report-card" data-report-card data-search="${escapeHtml(`${item.report_number} ${item.source_name} ${item.zone} ${objects}`.toLowerCase())}">
+    <div><div class="report-card-title">${escapeHtml(item.source_name)}</div><div class="report-card-meta">${escapeHtml(item.report_number)} · ${formatDate(item.report_created_at)}${waste ? " · Типы мусора" : ""}</div>${objectLinksMarkup(item.id)}</div>
     <div class="report-metric"><span>Участок</span><strong>${escapeHtml(item.zone)}</strong></div>
     <div class="report-metric"><span>${waste ? "Кадров с типом мусора" : "Детекции"}</span><strong>${waste ? item.classified_frame_count : item.detection_count}</strong></div>
     <div class="report-metric"><span>Оператор</span><strong>${escapeHtml(item.operator)}</strong></div>
-    <div><button class="btn btn-primary" data-open-report="${escapeHtml(item.report_id)}">Открыть</button></div>
+    <div class="registry-actions"><button class="btn btn-primary" data-open-report="${escapeHtml(item.report_id)}">Открыть</button><button class="btn" data-attach-analysis="${escapeHtml(item.id)}">К объекту</button></div>
   </article>`;
 }
 
@@ -495,10 +566,14 @@ function filterReports() {
 
 async function showReport(reportId) {
   const view = state.view;
-  const report = await api(`/api/reports/${encodeURIComponent(reportId)}`, { timeoutMs: 60000 });
+  const [report, links] = await Promise.all([api(`/api/reports/${encodeURIComponent(reportId)}`, { timeoutMs: 60000 }), api("/api/landfill-materials")]);
   if (view !== state.view) return;
+  window.destroyLandfillMap?.();
+  state.destroyCadastreMap?.();
+  state.destroyCadastreMap = null;
   state.view += 1;
   state.page = "report-detail";
+  state.materialLinks = links;
   breadcrumb.textContent = "ОТЧЁТ";
   content.innerHTML = reportDetailMarkup(report);
   bindDetailActions(report);
@@ -512,7 +587,7 @@ function reportDetailMarkup(report) {
     <div class="detail-header"><div><button class="btn" data-nav="reports">← Назад к отчётам</button><div class="page-heading" style="margin:15px 0 0">${heading(title, `${escapeHtml(report.report_number)} · Создан ${formatDate(report.report_created_at)}`)}</div></div>
       <div class="detail-actions">${video && !waste ? `<a class="btn" href="/api/analyses/${encodeURIComponent(report.id)}/video">⇩ Видео с разметкой</a>` : ""}
         <a class="btn" href="/api/reports/${encodeURIComponent(report.report_id)}/export.json">⇩ Экспорт JSON</a><a class="btn btn-primary" href="/api/reports/${encodeURIComponent(report.report_id)}/pdf">⇩ Скачать PDF</a><button class="btn" data-print>Печать</button></div>
-    </div>`;
+    </div><div class="card card-pad object-overview registry-section"><div><strong>Объект и этап работ</strong><div class="registry-actions">${objectLinksMarkup(report.id) || '<span class="registry-note">Пока без привязки к реестру.</span>'}</div></div><button class="btn" data-attach-analysis="${escapeHtml(report.id)}">Прикрепить к объекту</button></div>`;
   if (waste) return `${header}${wasteDetailMarkup(report, video)}`;
 
   const seenFrames = new Set();
@@ -652,7 +727,7 @@ async function renderLogs(analyses) {
     state.logAnalyses = [];
     content.innerHTML = `
     ${heading("Логи анализа", "Состояние задач, число обработанных кадров и результаты модели.")}
-    <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Загрузить медиа</button></div>
+    <div class="card card-pad"><div class="section-title"><h2>История анализов</h2><button class="btn" data-nav="upload">＋ Анализ материалов</button></div>
       ${deviceMarkup()}
       <div class="filter-row"><input type="search" id="analysis-search" placeholder="Поиск по имени файла"><select id="analysis-state"><option value="">Все состояния</option><option value="completed">Завершён</option><option value="queued">В очереди</option><option value="processing">В работе</option><option value="failed">Ошибка</option></select></div>
       <div id="analysis-table"><div class="loading">Загружаю…</div></div>
@@ -663,9 +738,10 @@ async function renderLogs(analyses) {
     content.querySelector("#analysis-state").addEventListener("change", filterAnalyses);
   }
   const eventLog = content.querySelector("#event-log");
-  const [rows, logs] = await Promise.all([analyses ?? api("/api/analyses"), api("/api/logs")]);
+  const [rows, logs, links] = await Promise.all([analyses ?? api("/api/analyses"), api("/api/logs"), api("/api/landfill-materials")]);
   if (!eventLog.isConnected) return;
   state.logAnalyses = rows;
+  state.materialLinks = links;
   filterAnalyses();
   eventLog.innerHTML = logListMarkup(logs);
 }
@@ -749,7 +825,7 @@ async function renderMap() {
 }
 
 async function renderPage() {
-  if (state.page === "landfills") return window.renderLandfillRegistry();
+  if (state.page === "landfills") return state.context.landfillId ? openLandfill(state.context.landfillId) : window.renderLandfillRegistry();
   if (state.page === "statistics") return renderStatistics();
   if (state.page === "upload") return renderUpload();
   if (state.page === "logs") return renderLogs();
@@ -762,11 +838,16 @@ document.addEventListener("click", async event => {
   const nav = event.target.closest("[data-page], [data-nav]");
   if (nav) {
     const page = nav.dataset.page || nav.dataset.nav;
-    if (page) setPage(page);
+    if (page) setPage(page, { landfillId: nav.dataset.object, stageId: nav.dataset.stage });
     return;
   }
   const stop = event.target.closest("[data-stop]");
   if (stop) return stopAnalysis(stop.dataset.stop);
+  const attach = event.target.closest("[data-attach-analysis]");
+  if (attach) {
+    try { await showAttachAnalysis(attach.dataset.attachAnalysis); } catch (error) { toast(error.message, "error"); }
+    return;
+  }
   const create = event.target.closest("[data-create-report], [data-details]");
   if (create) {
     const view = state.view;
@@ -788,7 +869,10 @@ window.addEventListener("resize", () => {
   if (state.page === "statistics" && canvas) drawTrend(canvas, state.trendData);
 });
 
-setPage("statistics");
+window.addEventListener("hashchange", () => {
+  if (location.hash === "#landfills") setPage("landfills");
+});
+setPage(location.hash === "#landfills" ? "landfills" : "statistics");
 api("/api/analyses").then(rows => {
   if (rows.some(isActiveAnalysis)) startPolling();
 }).catch(error => toast(error.message, "error"));

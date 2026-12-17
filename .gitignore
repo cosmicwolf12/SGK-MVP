@@ -4,3 +4,4 @@ inspection_data/
 .db.local.json
 __pycache__/
 *.pt
+/SGK-MVP/

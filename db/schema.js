@@ -1,7 +1,7 @@
 "use strict";
 
 const tables = ["analyses", "detections", "classifications", "activity_logs", "reports", "cadastre_layers", "cadastre_parcels",
-  "landfills", "landfill_surveys", "landfill_events"];
+  "landfills", "landfill_stages", "landfill_materials", "landfill_surveys", "landfill_events"];
 const identityTables = ["detections", "classifications", "activity_logs", "cadastre_layers", "cadastre_parcels", "landfill_events"];
 
 function createTables(postgres) {
@@ -59,6 +59,20 @@ function createTables(postgres) {
       revision INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL, created_by TEXT
     );
+    CREATE TABLE IF NOT EXISTS landfill_stages (
+      id TEXT PRIMARY KEY, landfill_id TEXT NOT NULL REFERENCES landfills(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, start_on TEXT, due_on TEXT, assignee TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','in_progress','completed')),
+      notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS landfill_materials (
+      id TEXT PRIMARY KEY, landfill_id TEXT NOT NULL REFERENCES landfills(id) ON DELETE CASCADE,
+      analysis_id TEXT NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES landfill_stages(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('baseline','intermediate','follow_up')),
+      captured_on TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, created_by TEXT,
+      UNIQUE(landfill_id,analysis_id)
+    );
     CREATE TABLE IF NOT EXISTS landfill_surveys (
       id TEXT PRIMARY KEY, landfill_id TEXT NOT NULL REFERENCES landfills(id) ON DELETE CASCADE,
       analysis_id TEXT REFERENCES analyses(id) ON DELETE SET NULL,
@@ -66,7 +80,9 @@ function createTables(postgres) {
       captured_on TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
       media_type TEXT NOT NULL CHECK (media_type IN ('photo','orthophoto')),
       source_name TEXT NOT NULL, source_rel TEXT NOT NULL, preview_rel TEXT NOT NULL, preview_json TEXT NOT NULL,
-      created_at TEXT NOT NULL, created_by TEXT
+      created_at TEXT NOT NULL, created_by TEXT,
+      stage_id TEXT REFERENCES landfill_stages(id) ON DELETE SET NULL,
+      evidence_role TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS landfill_events (
       id ${identity}, landfill_id TEXT NOT NULL REFERENCES landfills(id) ON DELETE CASCADE,
@@ -85,6 +101,8 @@ const indexes = `
   CREATE INDEX IF NOT EXISTS landfills_updated_idx ON landfills(updated_at DESC);
   CREATE INDEX IF NOT EXISTS landfill_surveys_case_date_idx ON landfill_surveys(landfill_id, captured_on, id);
   CREATE INDEX IF NOT EXISTS landfill_surveys_analysis_idx ON landfill_surveys(analysis_id);
+  CREATE INDEX IF NOT EXISTS landfill_stages_case_idx ON landfill_stages(landfill_id, start_on);
+  CREATE INDEX IF NOT EXISTS landfill_materials_analysis_idx ON landfill_materials(analysis_id);
   CREATE INDEX IF NOT EXISTS landfill_events_case_idx ON landfill_events(landfill_id, id DESC);
 `;
 
@@ -102,6 +120,8 @@ function initializeSqlite(connection) {
     ["analyses", "classified_frame_count", "INTEGER NOT NULL DEFAULT 0"],
     ["classifications", "regions_json", "TEXT"],
     ["activity_logs", "actor_username", "TEXT"],
+    ["landfill_surveys", "stage_id", "TEXT REFERENCES landfill_stages(id) ON DELETE SET NULL"],
+    ["landfill_surveys", "evidence_role", "TEXT NOT NULL DEFAULT ''"],
   ]) {
     if (!connection.prepare(`PRAGMA table_info(${table})`).all().some(row => row.name === name)) {
       connection.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);

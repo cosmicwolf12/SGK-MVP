@@ -1,6 +1,6 @@
 "use strict";
 
-const landfillLabels = { new: "Новая", confirmed: "Подтверждена", in_progress: "В работе", resolved: "Ликвидирована", rejected: "Отклонена" };
+const landfillLabels = { new: "Новая", confirmed: "Готова к работе", in_progress: "В работе", resolved: "Убрана", rejected: "Отклонена" };
 const landfillColors = { new: "gray", confirmed: "blue", in_progress: "amber", resolved: "green", rejected: "red" };
 const landfillMethods = { median: "Медиана высот по границе", plane: "Плоскость по границе", constant: "Ручная отметка" };
 const lfNum = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -12,8 +12,75 @@ const lfToday = () => {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 };
 const lfPath = id => `/api/landfills/${encodeURIComponent(id)}`;
-const repeatPair = item => item.surveys.some(repeat => repeat.kind === "follow_up" &&
-  item.surveys.some(base => base.kind === "baseline" && base.captured_on < repeat.captured_on));
+const evidenceKinds = { baseline: "До уборки", intermediate: "Ход работ", follow_up: "После уборки" };
+const stageLabels = { planned: "Запланирован", in_progress: "В работе", completed: "Завершён" };
+const repeatPair = item => {
+  const evidence = [...item.surveys, ...item.materials.filter(m => m.status === "completed")];
+  return evidence.some(repeat => repeat.kind === "follow_up" && evidence.some(base => base.kind === "baseline" && base.captured_on < repeat.captured_on));
+};
+const stageOptions = (item, selected = "") => `<option value="">Без этапа</option>${item.stages.map(s => `<option value="${s.id}" ${s.id === selected ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("")}`;
+function evidenceFields(item, selected = "") {
+  const hasBaseline = [...(item.surveys || []), ...(item.materials || [])].some(m => m.kind === "baseline");
+  const kind = item.surveys || item.materials ? (hasBaseline ? "intermediate" : "baseline") : "intermediate";
+  return `<label class="field">Когда снято?<input name="captured_on" type="date" value="${lfToday()}" max="${lfToday()}" required></label>
+    <label class="field">Что на материалах?<select name="kind">${Object.entries(evidenceKinds).map(([k, label]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="field full-width" ${item.stages.length ? "" : "hidden"}>Этап плана — необязательно<select name="stage_id">${stageOptions(item, selected)}</select></label>`;
+}
+
+function objectLinksMarkup(analysisId) {
+  const links = (state.materialLinks || []).filter(m => m.analysis_id === analysisId);
+  return links.map(m => `<button class="btn btn-small" data-nav="landfills" data-object="${m.landfill_id}">${escapeHtml(m.landfill_name)}${m.stage_name ? ` · ${escapeHtml(m.stage_name)}` : ""}</button>`).join(" ");
+}
+
+async function showAttachAnalysis(analysisId) {
+  const rows = await api("/api/landfills");
+  document.getElementById("attach-analysis-dialog")?.remove();
+  const dialog = document.createElement("dialog");
+  dialog.id = "attach-analysis-dialog";
+  dialog.className = "object-dialog";
+  dialog.innerHTML = `<form class="registry-fields" id="attach-analysis-form"><div class="section-title"><h2>Прикрепить к объекту</h2><button class="btn" type="button" data-close-dialog>Закрыть</button></div>
+    <p class="registry-note">Анализ и его отчёт будут доступны в карточке. Загружать файлы повторно не нужно.</p>
+    <label class="field">Объект<select name="landfill_id" required><option value="">Выберите объект</option>${rows.filter(l => !["resolved", "rejected"].includes(l.status)).map(l => `<option value="${l.id}">${escapeHtml(l.name)}</option>`).join("")}<option value="new">+ Создать новый объект</option></select></label>
+    <label class="field" id="attach-new-name" hidden>Название нового объекта<input name="name" maxlength="160" disabled></label>
+    <div id="attach-evidence" class="registry-fields">${evidenceFields({ stages: [] })}</div>
+    <label class="field">Комментарий<textarea name="notes" rows="2" maxlength="1000"></textarea></label>
+    <button class="btn btn-primary" type="submit">Прикрепить и открыть карточку</button></form>`;
+  document.body.append(dialog);
+  dialog.querySelector("[data-close-dialog]").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  const objectSelect = dialog.querySelector('[name="landfill_id"]');
+  let selectionVersion = 0;
+  objectSelect.onchange = async () => {
+    const version = ++selectionVersion;
+    const value = objectSelect.value;
+    const name = dialog.querySelector('[name="name"]');
+    name.closest("label").hidden = name.disabled = value !== "new";
+    name.required = value === "new";
+    const stage = dialog.querySelector('[name="stage_id"]');
+    stage.innerHTML = stageOptions({ stages: [] });
+    stage.closest("label").hidden = true;
+    if (value && value !== "new") {
+      try {
+        const item = await api(lfPath(value));
+        if (version === selectionVersion && dialog.isConnected) {
+          stage.innerHTML = stageOptions(item);
+          stage.closest("label").hidden = !item.stages.length;
+        }
+      } catch (error) { toast(error.message, "error"); }
+    }
+  };
+  bindLandfillForm("attach-analysis-form", async data => {
+    let id = data.get("landfill_id");
+    if (id === "new") {
+      const created = await lfJSON("/api/landfills", "POST", { name: data.get("name") });
+      id = created.id;
+      objectSelect.add(new Option(created.name, id));
+      objectSelect.value = id;
+    }
+    return lfJSON(`${lfPath(id)}/materials`, "POST", { ...Object.fromEntries(data), analysis_id: analysisId });
+  }, "Анализ прикреплён.", item => { dialog.close(); setPage("landfills", { landfillId: item.id }); });
+  dialog.showModal();
+}
 
 let landfillMap;
 window.destroyLandfillMap = () => { landfillMap?.destroy(); landfillMap = null; };
@@ -28,6 +95,7 @@ function bindLandfillForm(id, save, message, done) {
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const button = form.querySelector('button[type="submit"]');
+    if (!button) return;
     const data = new FormData(form);
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
@@ -47,23 +115,12 @@ async function renderLandfillRegistry() {
   const rows = await api("/api/landfills");
   if (view !== state.view) return;
   content.innerHTML = `
-    ${heading("Реестр свалок", "Карточка объекта, подтверждение контура, назначение работ и проверка результата по повторной съёмке.")}
-    <div class="registry-layout">
-      <form class="card card-pad registry-fields" id="landfill-create">
-        <div class="section-title"><h2>Новый объект</h2></div>
-        <label class="field">Название / адрес<input name="name" maxlength="160" required placeholder="Например, участок у дороги"></label>
-        <label class="field">Примечание<textarea name="description" maxlength="2000" rows="2" placeholder="Ориентир или причина выезда"></textarea></label>
-        <button class="btn btn-primary" type="submit">Создать карточку</button>
-      </form>
-      <div class="card card-pad"><div class="section-title"><h2>Как вести объект</h2></div>
-        <ol class="registry-steps"><li>Добавьте исходную съёмку и сохраните контур.</li><li>Проверьте площадь и подтвердите объект.</li><li>Назначьте ответственного и срок.</li><li>После работ приложите повторную съёмку и закройте карточку.</li></ol>
-      </div>
-    </div>
-    <section class="card card-pad registry-section"><div class="section-title"><h2>Объекты</h2></div>
+    <div class="registry-simple">${heading("Реестр свалок", "Добавьте свалку, сохраняйте фотографии и отмечайте ход уборки.", '<button class="btn btn-primary" id="new-landfill">+ Добавить свалку</button>')}
+    <section class="card card-pad">
       <div class="filter-row"><input type="search" id="landfill-search" aria-label="Поиск по названию или ответственному" placeholder="Название или ответственный">
         <select id="landfill-filter" aria-label="Статус объекта"><option value="">Все статусы</option>
           ${Object.entries(landfillLabels).map(([status, label]) => `<option value="${status}">${label}</option>`).join("")}</select></div>
-      <div id="landfill-rows"></div></section>`;
+      <div id="landfill-rows"></div></section></div>`;
   const search = document.getElementById("landfill-search");
   const filter = document.getElementById("landfill-filter");
   const render = () => {
@@ -71,13 +128,12 @@ async function renderLandfillRegistry() {
     const visible = rows.filter(row => (!filter.value || row.status === filter.value)
       && `${row.name} ${row.assignee || ""}`.toLocaleLowerCase("ru-RU").includes(needle));
     const today = lfToday();
-    document.getElementById("landfill-rows").innerHTML = visible.length ? `<div class="table-wrap"><table><thead>
-      <tr><th>Объект</th><th>Статус</th><th>Площадь</th><th>Съёмки</th><th>Ответственный · срок</th></tr></thead><tbody>${visible.map(row => `<tr>
-        <td><button class="btn registry-open" type="button" data-landfill="${row.id}">${escapeHtml(row.name)}</button></td>
-        <td>${lfStatus(row)}</td><td>${row.confirmed_at ? lfArea(row.area_m2) : "—"}</td><td>${row.survey_count}</td>
-        <td>${escapeHtml(row.assignee || "—")}${row.due_on ? ` · ${lfDate(row.due_on)}` : ""}
-        ${row.status === "in_progress" && row.due_on < today ? `<span class="badge badge-red">Просрочено</span>` : ""}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="empty-inline">${rows.length ? "Подходящих объектов нет." : "Создайте первую карточку объекта."}</div>`;
+    document.getElementById("landfill-rows").innerHTML = visible.length ? `<div class="landfill-list">${visible.map(row => `<button class="landfill-row" type="button" data-landfill="${row.id}">
+      <span class="landfill-row-main"><strong>${escapeHtml(row.name)}</strong><span>${row.assignee ? escapeHtml(row.assignee) : "Ответственный пока не назначен"}${row.due_on ? ` · до ${lfDate(row.due_on)}` : ""}</span></span>
+      <span class="landfill-row-meta">${row.survey_count} материалов${row.confirmed_at ? ` · ${lfArea(row.area_m2)}` : ""}</span>
+      <span class="registry-actions">${row.status === "in_progress" && row.due_on < today ? '<span class="badge badge-red">Просрочено</span>' : ""}${lfStatus(row)}<span aria-hidden="true">→</span></span></button>`).join("")}</div>`
+      : `<div class="registry-empty"><strong>${rows.length ? "Ничего не найдено" : "Пока нет ни одной свалки"}</strong><p>${rows.length ? "Попробуйте другое название или статус." : "Нажмите «Добавить свалку». Для начала достаточно названия или адреса."}</p>${rows.length ? "" : '<button class="btn btn-primary" id="first-landfill">+ Добавить свалку</button>'}</div>`;
+    document.getElementById("first-landfill")?.addEventListener("click", showCreateLandfill);
   };
   search.addEventListener("input", render);
   filter.addEventListener("change", render);
@@ -86,48 +142,108 @@ async function renderLandfillRegistry() {
     if (button) openLandfill(button.dataset.landfill).catch(error => toast(error.message, "error"));
   });
   render();
-  bindLandfillForm("landfill-create", data => lfJSON("/api/landfills", "POST", Object.fromEntries(data)), "Карточка создана.",
-    next => openLandfill(next.id));
+  document.getElementById("new-landfill").onclick = showCreateLandfill;
+}
+
+function registryDialog(title, markup) {
+  document.getElementById("registry-dialog")?.remove();
+  const dialog = document.createElement("dialog");
+  dialog.id = "registry-dialog";
+  dialog.className = "object-dialog registry-simple";
+  dialog.setAttribute("aria-labelledby", "registry-dialog-title");
+  dialog.innerHTML = `<div class="section-title"><h2 id="registry-dialog-title">${title}</h2><button type="button" class="btn" data-close>Закрыть</button></div>${markup}`;
+  document.body.append(dialog);
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.showModal();
+  return dialog;
+}
+
+function showCreateLandfill() {
+  const dialog = registryDialog("Добавить свалку", `<form class="registry-fields" id="landfill-create">
+    <p class="registry-note">Укажите место. Фото и остальные сведения можно добавить позже.</p>
+    <label class="field">Название или адрес<input name="name" maxlength="160" required placeholder="Например, свалка у посёлка Берёзовка" autofocus></label>
+    <label class="field">Комментарий — необязательно<textarea name="description" maxlength="2000" rows="2" placeholder="Как найти это место"></textarea></label>
+    <button class="btn btn-primary" type="submit">Создать карточку</button></form>`);
+  bindLandfillForm("landfill-create", data => lfJSON("/api/landfills", "POST", Object.fromEntries(data)), "Свалка добавлена.",
+    next => { dialog.close(); return openLandfill(next.id); });
 }
 
 function registryWorkflow(item) {
   const status = item.status;
-  return `<section class="card card-pad registry-fields"><div class="section-title"><h2>Ход работ</h2>${lfStatus(item)}</div>
-    ${item.assignee ? `<p class="registry-note">Ответственный: <strong>${escapeHtml(item.assignee)}</strong> · срок: ${lfDate(item.due_on)}</p>` : ""}
+  const closed = ["resolved", "rejected"].includes(status);
+  const evidence = [...item.surveys, ...item.materials.filter(m => m.status === "completed")];
+  const hasBaseline = evidence.some(m => m.kind === "baseline");
+  const instruction = closed ? (status === "resolved" ? "Уборка завершена" : "Карточка отклонена")
+    : status === "new" ? (item.polygon ? "Место указано. Подтвердите границы" : "Укажите место на карте")
+    : status === "confirmed" ? "Назначьте ответственного за уборку" : "Уборка в работе";
+  return `<section class="card card-pad registry-next registry-fields"><div><span class="registry-kicker">${closed ? "Результат" : "Следующий шаг"}</span><h2>${instruction}</h2></div>
+    ${item.assignee ? `<p>Ответственный: <strong>${escapeHtml(item.assignee)}</strong> · до ${lfDate(item.due_on)}</p>` : ""}
     ${status === "new" ? `<form id="landfill-confirm" class="registry-fields">
-      <p class="registry-note">${item.polygon ? "Сверьте контур с ортофотопланом и нажмите «Подтвердить объект»." : "Сначала сохраните контур на карте или загрузите его из GeoJSON."}</p>
-      <button class="btn btn-primary" type="submit" ${item.polygon ? "" : "disabled"}>Подтвердить объект</button></form>` : ""}
-    ${["confirmed", "in_progress"].includes(status) ? `<form id="landfill-assign" class="registry-fields">
-      <label class="field">Ответственный<input name="assignee" required maxlength="120" value="${escapeHtml(item.assignee || "")}" placeholder="ФИО или подразделение"></label>
-      <label class="field">Срок выполнения<input name="due_on" type="date" required value="${escapeHtml(item.due_on || "")}"></label>
-      <button class="btn btn-primary" type="submit">${status === "confirmed" ? "Назначить работу" : "Обновить назначение"}</button></form>` : ""}
+      <p class="registry-note">${item.polygon ? "Проверьте выделенную территорию. После подтверждения можно назначить уборку." : "Откройте карту и обведите свалку. Фотографии можно добавить уже сейчас."}</p>
+      ${item.polygon ? '<button class="btn btn-primary" type="submit">Подтвердить границы</button>' : '<button class="btn btn-primary" type="button" id="show-location">Указать на карте</button>'}</form>` : ""}
+    ${["confirmed", "in_progress"].includes(status) ? `${status === "in_progress" ? '<details class="registry-fold"><summary>Изменить ответственного или срок</summary>' : ""}<form id="landfill-assign" class="registry-form-grid">
+      <label class="field">Кто отвечает за уборку?<input name="assignee" required maxlength="120" value="${escapeHtml(item.assignee || "")}" placeholder="ФИО или организация"></label>
+      <label class="field">Убрать до<input name="due_on" type="date" required value="${escapeHtml(item.due_on || "")}"></label>
+      <button class="btn ${status === "confirmed" ? "btn-primary" : ""}" type="submit">${status === "confirmed" ? "Начать работу" : "Сохранить"}</button></form>${status === "in_progress" ? "</details>" : ""}` : ""}
     ${status === "in_progress" ? `<form id="landfill-resolve" class="registry-fields">
-      <label class="field">Результат повторного выезда<textarea name="note" rows="2" maxlength="600" required></textarea></label>
-      ${repeatPair(item) ? "" : '<p class="registry-note">Для закрытия нужна исходная и более поздняя повторная съёмка.</p>'}
-      <button class="btn" type="submit" ${repeatPair(item) ? "" : "disabled"}>Зафиксировать ликвидацию</button></form>` : ""}
-    <details><summary>${status === "new" ? "Отклонить объект" : "Вернуть в черновик"}</summary>
-      <form id="landfill-alternative" class="registry-fields"><label class="field">Причина<input name="note" required maxlength="600"></label>
-        <button class="btn" type="submit">${status === "new" ? "Отклонить" : "Вернуть в черновик"}</button></form></details></section>`;
+      ${repeatPair(item) ? '<label class="field">Результат проверки<textarea name="note" rows="2" maxlength="600" placeholder="Что проверили после уборки" required></textarea></label><button class="btn btn-primary" type="submit">Подтвердить: свалка убрана</button>' : `<p class="registry-note">${hasBaseline ? "Когда уборка закончится, добавьте фото «После уборки» с датой позже исходной съёмки." : "Добавьте материалы «До уборки», затем «После уборки» с более поздней датой."}</p><button class="btn" type="button" id="add-control-material">Добавить ${hasBaseline ? "фото после уборки" : "фото до уборки"}</button>`}</form>` : ""}
+    ${closed ? `<p class="registry-note">${status === "resolved" ? "Материалы и отчёты сохранены. Чтобы продолжить работу, откройте «Другие действия» внизу карточки." : "Причина сохранена в истории. При необходимости карточку можно вернуть в работу через «Другие действия»."}</p>` : ""}</section>`;
 }
 
-function registrySurveys(item, analyses, editable) {
-  const today = lfToday();
-  return `<section class="card card-pad registry-section"><div class="section-title"><h2>Съёмки объекта</h2><small>${item.surveys.length} материалов</small></div>
-    ${item.surveys.length ? `<div class="registry-gallery">${item.surveys.map(survey => `<article class="registry-evidence">
-      <a href="${escapeHtml(survey.preview_url)}" target="_blank" rel="noopener noreferrer"><img loading="lazy" src="${escapeHtml(survey.preview_url)}" alt="${escapeHtml(survey.source_name)}"></a>
-      <div><strong>${survey.kind === "baseline" ? "До работ" : "После работ"} · ${lfDate(survey.captured_on)}</strong>
-        <p class="registry-note">${escapeHtml(survey.source_name)}${survey.media_type === "orthophoto" ? " · GeoTIFF" : " · фото"}</p>
-        ${survey.notes ? `<p class="registry-note">${escapeHtml(survey.notes)}</p>` : ""}
-        ${survey.analysis_id ? `<button class="btn" type="button" data-details="${survey.analysis_id}">Анализ YOLO</button>` : ""}
-      </div></article>`).join("")}</div>` : `<div class="empty-inline">Исходных и повторных съёмок ещё нет.</div>`}
-    ${editable ? `<form id="landfill-survey" class="registry-form-grid">
-      <label class="field">Тип съёмки<select name="kind"><option value="baseline">Исходная — до работ</option><option value="follow_up">Повторная — после работ</option></select></label>
-      <label class="field">Дата съёмки<input name="captured_on" type="date" value="${today}" max="${today}" required></label>
-      <label class="field">GeoTIFF или фото JPG / PNG<input name="files" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png" required></label>
-      <label class="field">Связать с анализом YOLO<select name="analysis_id"><option value="">Не связывать</option>${analyses.map(a => `<option value="${a.id}">${escapeHtml(a.source_name)}</option>`).join("")}</select></label>
-      <label class="field full-width">Комментарий к съёмке<textarea name="notes" rows="2" maxlength="1000"></textarea></label>
-      <div class="full-width"><button class="btn btn-primary" type="submit">Добавить съёмку</button> <span class="registry-note">GeoTIFF до 128 МБ, фото до 16 МБ</span></div>
-    </form>` : ""}</section>`;
+function registrySurveys(item, editable) {
+  const observations = [...item.surveys, ...item.materials].sort((a, b) => b.captured_on.localeCompare(a.captured_on));
+  return `<section class="card card-pad registry-section" id="object-materials"><div class="section-title"><div><h2>Фото и отчёты</h2><p class="registry-note">${observations.length ? `Сохранено материалов: ${observations.length}` : "Сохраните, как выглядело место до и после уборки."}</p></div>${editable ? '<button class="btn btn-primary" id="add-landfill-material">+ Добавить материалы</button>' : ""}</div>
+    <div class="observation-list">${observations.map(s => `<article class="observation">
+      ${s.preview_url ? `<a href="${escapeHtml(s.preview_url)}" target="_blank" rel="noopener"><img loading="lazy" src="${escapeHtml(s.preview_url)}" alt="Фото обследования"></a>` : `<div class="observation-icon" aria-hidden="true">▤</div>`}
+      <div class="observation-body"><strong>${lfDate(s.captured_on)} · ${escapeHtml(evidenceKinds[s.kind])}</strong>
+        <p>${escapeHtml(s.source_name)}</p><p class="registry-note">${escapeHtml(item.stages.find(stage => stage.id === s.stage_id)?.name || "Без этапа")}${s.status ? ` · ${escapeHtml({ completed: "Анализ завершён", queued: "В очереди", processing: "Анализируется", failed: "Ошибка анализа", stopping: "Останавливается" }[s.status] || s.status)}` : ""}</p>
+        ${s.notes ? `<p class="registry-note">${escapeHtml(s.notes)}</p>` : ""}
+      </div><div class="registry-actions">${s.report_id ? `<button class="btn" data-open-report="${s.report_id}">Открыть отчёт</button>` : s.analysis_id && (!s.status || s.status === "completed") ? `<button class="btn" data-create-report="${s.analysis_id}">Создать отчёт</button>` : ""}</div>
+    </article>`).join("") || `<div class="registry-empty"><strong>Добавьте первые фотографии</strong><p>Можно загрузить фото или прикрепить уже готовый анализ.</p></div>`}</div>
+    </section>`;
+}
+
+function showLandfillMaterial(item, analyses, done, kind) {
+  const available = analyses.filter(a => a.status === "completed" && !item.materials.some(m => m.analysis_id === a.id));
+  const dialog = registryDialog("Добавить материалы", `<div class="registry-choice" role="group" aria-label="Источник материалов"><button type="button" class="btn" data-source="photo" aria-pressed="true">Загрузить фото</button><button type="button" class="btn" data-source="ready" aria-pressed="false">Готовый анализ</button></div>
+    <form id="landfill-material-form" class="registry-form-grid">
+      <fieldset class="full-width registry-fields" data-fields="photo"><label class="field">Выберите фото<input name="files" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png" required></label><p class="registry-note">JPG или PNG до 16 МБ. Можно также загрузить снимок для карты GeoTIFF до 128 МБ.</p></fieldset>
+      <fieldset class="full-width registry-fields" data-fields="ready" hidden disabled><label class="field">Готовый анализ<select name="analysis_id" required><option value="">Выберите результат</option>${available.map(a => `<option value="${a.id}">${escapeHtml(a.source_name)}${a.report_id ? " · есть отчёт" : ""}</option>`).join("")}</select></label><p class="registry-note">${available.length ? "Файлы уже загружены — повторно загружать их не нужно." : "Пока нет готовых анализов для добавления. Можно загрузить фото или запустить новый анализ ниже."}</p></fieldset>
+      ${evidenceFields(item)}
+      <label class="field full-width">Комментарий — необязательно<textarea name="notes" rows="2" maxlength="1000"></textarea></label>
+      <button type="submit" class="btn btn-primary full-width">Сохранить материалы</button>
+    </form><div class="registry-dialog-footer"><span>Нужен анализ фотографий или видео с ИИ?</span><button type="button" class="btn" id="material-new-analysis">Перейти к анализу</button></div>`);
+  let source = "photo";
+  if (kind) dialog.querySelector('[name="kind"]').value = kind;
+  dialog.querySelectorAll("[data-source]").forEach(button => button.onclick = () => {
+    source = button.dataset.source;
+    dialog.querySelectorAll("[data-source]").forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+    dialog.querySelectorAll("[data-fields]").forEach(group => { group.hidden = group.disabled = group.dataset.fields !== source; });
+    dialog.querySelector('[type="submit"]').disabled = source === "ready" && !available.length;
+  });
+  dialog.querySelector("#material-new-analysis").onclick = () => { dialog.close(); setPage("upload", { landfillId: item.id, evidenceKind: kind }); };
+  bindLandfillForm("landfill-material-form", data => source === "photo"
+    ? api(`${lfPath(item.id)}/surveys`, { method: "POST", body: data })
+    : lfJSON(`${lfPath(item.id)}/materials`, "POST", Object.fromEntries(data)), "Материалы сохранены.", next => { dialog.close(); done(next); });
+}
+
+function registryStages(item, editable) {
+  const fields = (s = {}) => `<label class="field full-width">Название этапа<input name="name" list="stage-suggestions" maxlength="160" required value="${escapeHtml(s.name || "")}" placeholder="Выберите подсказку или введите своё название"></label>
+    <label class="field">Начало<input name="start_on" type="date" value="${escapeHtml(s.start_on || "")}"></label>
+    <label class="field">Срок<input name="due_on" type="date" value="${escapeHtml(s.due_on || "")}"></label>
+    <label class="field">Ответственный<input name="assignee" maxlength="120" value="${escapeHtml(s.assignee || "")}"></label>
+    <label class="field">Статус этапа<select name="status">${Object.entries(stageLabels).map(([k, label]) => `<option value="${k}" ${k === s.status ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="field full-width">Задачи и примечания<textarea name="notes" maxlength="1000" rows="2">${escapeHtml(s.notes || "")}</textarea></label>`;
+  return `<details class="card card-pad registry-section registry-fold" id="object-plan"><summary>План на годы <span class="registry-note">${item.stages.length ? `Этапов: ${item.stages.length}` : "Необязательно"}</span></summary>
+    <p class="registry-note">Если работа займёт несколько лет, добавьте этапы со своими сроками и ответственными.</p>
+    <datalist id="stage-suggestions">${["Первичное обследование", "Подготовка документации", "Согласования и финансирование", "Ликвидация", "Контроль результата", "Мониторинг территории"].map(n => `<option value="${n}"></option>`).join("")}</datalist>
+    <div class="stage-list">${item.stages.map(s => `<article class="stage-card"><div class="section-title"><h3>${escapeHtml(s.name)}</h3><span class="badge badge-${s.status === "completed" ? "green" : s.status === "in_progress" ? "blue" : "gray"}">${stageLabels[s.status]}</span></div>
+      <p>${s.start_on ? lfDate(s.start_on) : "Начало не задано"} → ${s.due_on ? lfDate(s.due_on) : "Срок не задан"}</p><p class="registry-note">${escapeHtml(s.assignee || "Ответственный не назначен")}</p>
+      ${s.notes ? `<p>${escapeHtml(s.notes)}</p>` : ""}
+      <p class="registry-note">Материалов: ${[...item.surveys, ...item.materials].filter(m => m.stage_id === s.id).length}</p>
+      ${editable ? `<div class="registry-actions"><button class="btn" data-nav="upload" data-object="${item.id}" data-stage="${s.id}">Анализ для этапа</button></div><details><summary>Изменить этап</summary><form class="registry-form-grid stage-edit" data-stage-id="${s.id}">${fields(s)}<button class="btn full-width" type="submit">Сохранить этап</button></form></details>` : ""}</article>`).join("")}</div>
+    ${editable ? `<details class="object-form-panel"><summary>+ Добавить этап</summary><form id="landfill-stage" class="registry-form-grid">${fields()}<button class="btn btn-primary full-width" type="submit">Добавить этап</button></form></details>` : ""}</details>`;
 }
 
 function registryCalculations(item, layers, editable) {
@@ -135,7 +251,7 @@ function registryCalculations(item, layers, editable) {
   const volume = item.volume;
   const active = item.confirmed_at && editable;
   return `<div class="registry-layout registry-section"><section class="card card-pad registry-fields">
-    <div class="section-title"><h2>Кадастровые пересечения</h2><button class="btn" type="button" data-nav="map">Кадастровая карта</button></div>
+    <div class="section-title"><h2>Кадастровые пересечения</h2><button class="btn" type="button" data-nav="map" data-object="${item.id}">Показать объект на карте</button></div>
     ${active && layers.length ? `<form id="landfill-cadastre" class="registry-fields">
       <label class="field">Локальный кадастровый слой<select name="layer_id"><option value="">Все импортированные слои</option>
       ${layers.map(layer => `<option value="${layer.id}" ${cadastral?.layer_id === layer.id ? "selected" : ""}>${escapeHtml(layer.name)}</option>`).join("")}</select></label>
@@ -178,7 +294,7 @@ function initRegistryMap(item, done) {
     imagery.addLayer(overlay);
     if (!item.polygon) map.fitBounds(bounds, { padding: 20, maxZoom: 19 });
   }
-  for (const survey of rasters) picker.add(new Option(`${survey.kind === "baseline" ? "До работ" : "После работ"} · ${lfDate(survey.captured_on)}`, survey.id));
+  for (const survey of rasters) picker.add(new Option(`${evidenceKinds[survey.kind]} · ${lfDate(survey.captured_on)}`, survey.id));
   if (rasters.length) picker.value = rasters[0].id;
   picker.disabled = !rasters.length;
   picker.addEventListener("change", showRaster);
@@ -217,7 +333,8 @@ function initRegistryMap(item, done) {
     });
     map.setDoubleClickZoom(!drawing);
     target.classList.toggle("is-drawing", drawing);
-    hint.textContent = drawing ? `Рисование включено: нажимайте по краю объекта. Вершин: ${points.length}.` : `Вершин: ${points.length}. Их можно перетащить или удалить правым кликом.`;
+    hint.textContent = drawing ? `Нажимайте по краю свалки. Точек: ${points.length}. Нужно хотя бы три.` : `Точек: ${points.length}. Их можно перетащить или удалить правой кнопкой мыши.`;
+    draw.textContent = drawing ? "Закончить рисование" : "Добавить точки";
     draw.setAttribute("aria-pressed", String(drawing));
     save.disabled = points.length < 3;
   }
@@ -229,7 +346,7 @@ function initRegistryMap(item, done) {
     save.disabled = true;
     try {
       const next = await lfJSON(`${lfPath(item.id)}/contour`, "PUT", { geometry: { type: "Polygon", coordinates: [points] } });
-      if (save.isConnected) { done(next); toast("Контур сохранён как черновик."); }
+      if (save.isConnected) { done(next); toast("Границы сохранены."); }
     } catch (error) { if (save.isConnected) { refresh(); toast(error.message, "error"); } }
   };
   bindLandfillForm("landfill-contour-file", async data => {
@@ -240,44 +357,55 @@ function initRegistryMap(item, done) {
     if (value?.type === "FeatureCollection" && value.features?.length === 1) value = value.features[0];
     if (value?.type === "Feature") value = value.geometry;
     return lfJSON(`${lfPath(item.id)}/contour`, "PUT", { geometry: value });
-  }, "Контур импортирован как черновик.", done);
+  }, "Границы загружены.", done);
   refresh();
 }
 
 async function openLandfill(id) {
+  state.destroyCadastreMap?.();
+  state.destroyCadastreMap = null;
+  state.page = "landfills";
+  state.context = { landfillId: id };
+  document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.page === "landfills"));
   const view = ++state.view;
   const [item, layers, analyses] = await Promise.all([api(lfPath(id)), api("/api/cadastre/layers"), api("/api/analyses")]);
   if (view !== state.view) return;
+  let rendered = false;
   const render = current => {
     if (view !== state.view) return;
+    const expanded = rendered ? [...content.querySelectorAll("details[id][open]")].map(el => el.id) : [];
+    rendered = true;
     window.destroyLandfillMap();
     breadcrumb.textContent = "КАРТОЧКА СВАЛКИ";
     const editable = !["resolved", "rejected"].includes(current.status);
     const endpoint = lfPath(current.id);
-    content.innerHTML = `<div class="registry-fields"><div><button class="btn" type="button" data-nav="landfills">← Все объекты</button></div>
-      ${heading(escapeHtml(current.name), "Контур, материалы съёмок и ход работ", current.confirmed_at ? `<div class="detail-actions">
-        <a class="btn" href="${endpoint}/export.geojson">GeoJSON</a><a class="btn btn-primary" href="${endpoint}/report.pdf">PDF-карточка</a></div>` : "")}</div>
-      <div class="registry-layout registry-map-layout"><section class="card card-pad registry-fields">
-        <div class="section-title"><h2>Геопривязанный контур</h2><span class="badge ${current.confirmed_at ? "badge-green" : "badge-amber"}">${current.confirmed_at ? "Подтверждён" : "Черновик"}</span></div>
-        <p class="registry-note">Площадь: <strong>${lfArea(current.area_m2)}</strong>${current.calculation_crs ? ` · ${escapeHtml(current.calculation_crs)}` : ""}
-          ${current.center_lat == null ? "" : ` · WGS 84: ${Number(current.center_lat).toFixed(6)}, ${Number(current.center_lon).toFixed(6)}`}</p>
-        <label class="field">Ортофотоплан на карте<select id="landfill-layer"><option value="">Только базовая карта</option></select></label>
+    content.innerHTML = `<div class="registry-simple"><div class="registry-back"><button class="btn" type="button" data-nav="landfills">← Все свалки</button><button class="btn" data-nav="landfills" data-object="${current.id}">Обновить</button></div>
+      ${heading(escapeHtml(current.name), current.description ? escapeHtml(current.description) : "Фото, отчёты и ход уборки — в одной карточке.", `<div class="registry-actions">${lfStatus(current)}${current.confirmed_at ? `<a class="btn" href="${endpoint}/report.pdf">Скачать отчёт PDF</a>` : ""}</div>`)}
+       ${registryWorkflow(current)}
+       ${registrySurveys(current, editable)}
+       <details class="card card-pad registry-section registry-fold" id="object-location"><summary>Место на карте <span class="registry-note">${current.polygon ? lfArea(current.area_m2) : "Место ещё не указано"}</span></summary><div class="registry-fields">
+         <p class="registry-note">${current.status === "new" ? "Нажимайте по краю свалки, чтобы обвести её. Затем сохраните границы." : "На карте выделены сохранённые границы свалки."}</p>
+        <label class="field" ${current.surveys.some(s => s.media_type === "orthophoto") ? "" : "hidden"}>Снимок на карте<select id="landfill-layer"><option value="">Обычная карта</option></select></label>
         <div class="registry-map" id="landfill-map" aria-label="Карта контура и ортофотопланов"></div>
         ${current.status === "new" ? `<div class="registry-actions"><button class="btn" type="button" id="landfill-draw">Рисовать</button>
           <button class="btn" type="button" id="landfill-undo">Убрать последнюю точку</button><button class="btn" type="button" id="landfill-reset">Начать заново</button>
-          <button class="btn btn-primary" type="button" id="landfill-save-contour">Сохранить контур</button></div><p id="landfill-draw-hint" class="registry-note"></p>
-          <form id="landfill-contour-file" class="registry-actions"><label class="field">Или импортируйте один Polygon WGS 84<input type="file" name="geometry" accept=".geojson,.json" required></label>
-            <button class="btn" type="submit">Импортировать контур</button></form>` : ""}
-      </section>${registryWorkflow(current)}</div>
-      ${registrySurveys(current, analyses.filter(a => a.status === "completed"), editable)}
-      ${registryCalculations(current, layers, editable)}
-      <div class="registry-layout registry-section"><section class="card card-pad registry-fields"><div class="section-title"><h2>Атрибуты объекта</h2></div>
+          <button class="btn btn-primary" type="button" id="landfill-save-contour">Сохранить границы</button></div><p id="landfill-draw-hint" class="registry-note"></p>
+          <details class="registry-fold"><summary>Загрузить готовые границы из файла</summary><form id="landfill-contour-file" class="registry-actions"><label class="field">Файл GeoJSON<input type="file" name="geometry" accept=".geojson,.json" required></label>
+            <button class="btn" type="submit">Загрузить границы</button></form></details>` : ""}
+        <button class="btn" type="button" data-nav="map" data-object="${current.id}">Открыть кадастровую карту</button>
+      </div></details>
+       ${registryStages(current, editable)}
+       <details class="registry-section card card-pad registry-fold"><summary>Данные для специалистов <span class="registry-note">Кадастр, объём, GeoJSON</span></summary>${registryCalculations(current, layers, editable)}${current.confirmed_at ? `<a class="btn" href="${endpoint}/export.geojson">Скачать границы GeoJSON</a>` : ""}</details>
+      <details class="card card-pad registry-section registry-fold"><summary>Сведения о свалке</summary><div class="registry-fields">
         ${editable ? `<form id="landfill-meta" class="registry-fields"><label class="field">Название<input name="name" maxlength="160" value="${escapeHtml(current.name)}" required></label>
           <label class="field">Тип отходов по оценке оператора<input name="waste_type" maxlength="160" value="${escapeHtml(current.waste_type)}"></label>
           <label class="field">Примечание<textarea name="description" maxlength="2000" rows="2">${escapeHtml(current.description)}</textarea></label>
-          <button class="btn" type="submit">Сохранить атрибуты</button></form>` : `<p>${escapeHtml(current.description || "Без примечаний")}</p><p>Тип отходов: ${escapeHtml(current.waste_type || "—")}</p>`}
-      </section><section class="card card-pad registry-fields"><div class="section-title"><h2>История карточки</h2></div><ol class="registry-timeline">
-        ${current.events.map(event => `<li><strong>${escapeHtml(event.message)}</strong><small>${formatDate(event.created_at)} · ${escapeHtml(event.actor_username ?? "Локальный оператор")}</small></li>`).join("")}</ol></section></div>`;
+          <button class="btn" type="submit">Сохранить</button></form>` : `<p>${escapeHtml(current.description || "Без примечаний")}</p><p>Тип отходов: ${escapeHtml(current.waste_type || "—")}</p>`}
+      </div></details><details class="card card-pad registry-section registry-fold"><summary>История изменений</summary><ol class="registry-timeline">
+        ${current.events.map(event => `<li><strong>${escapeHtml(event.message)}</strong><small>${formatDate(event.created_at)} · ${escapeHtml(event.actor_username ?? "Локальный оператор")}</small></li>`).join("")}</ol></details>
+      <details class="registry-section registry-fold registry-other"><summary>Другие действия</summary><form id="landfill-alternative" class="registry-fields">
+        <p class="registry-note">${current.status === "new" ? "Если карточка создана по ошибке, её можно отклонить." : "Возврат в черновик позволит изменить границы. Подтверждение, общий ответственный, срок и расчёты будут сброшены. Фото и план сохранятся."}</p>
+        <label class="field">Причина<input name="note" required maxlength="600"></label><button class="btn" type="submit">${current.status === "new" ? "Отклонить карточку" : "Вернуть в черновик"}</button></form></details></div>`;
     const workflow = (form, action, message) => bindLandfillForm(form, data => lfJSON(`${endpoint}/workflow`, "POST", {
       action, ...Object.fromEntries(data),
     }), message, render);
@@ -286,20 +414,41 @@ async function openLandfill(id) {
     workflow("landfill-resolve", "resolve", "Ликвидация зафиксирована.");
     workflow("landfill-alternative", current.status === "new" ? "reject" : "reopen", "Статус обновлён.");
     bindLandfillForm("landfill-meta", data => lfJSON(endpoint, "PATCH", Object.fromEntries(data)), "Атрибуты сохранены.", render);
+    document.getElementById("add-landfill-material")?.addEventListener("click", () => showLandfillMaterial(current, analyses, render));
+    document.getElementById("add-control-material")?.addEventListener("click", () => {
+      const hasBaseline = [...current.surveys, ...current.materials.filter(m => m.status === "completed")].some(m => m.kind === "baseline");
+      showLandfillMaterial(current, analyses, render, hasBaseline ? "follow_up" : "baseline");
+    });
+    bindLandfillForm("landfill-stage", data => lfJSON(`${endpoint}/stages`, "POST", Object.fromEntries(data)), "Этап добавлен.", render);
+    document.querySelectorAll(".stage-edit").forEach((form, index) => {
+      form.id = `stage-edit-${index}`;
+      bindLandfillForm(form.id, data => lfJSON(`${endpoint}/stages/${form.dataset.stageId}`, "PATCH", Object.fromEntries(data)), "Этап обновлён.", render);
+    });
     bindLandfillForm("landfill-cadastre", data => lfJSON(`${endpoint}/cadastre`, "POST", data.get("layer_id")
       ? { layer_id: Number(data.get("layer_id")) } : {}), "Пересечения рассчитаны.", render);
-    for (const [form, route, message] of [["landfill-survey", "surveys", "Съёмка добавлена."], ["landfill-volume", "volume", "Оценка объёма сохранена."]]) {
-      bindLandfillForm(form, data => api(`${endpoint}/${route}`, { method: "POST", body: data }), message, render);
-    }
+    bindLandfillForm("landfill-volume", data => api(`${endpoint}/volume`, { method: "POST", body: data }), "Оценка объёма сохранена.", render);
     document.getElementById("landfill-method")?.addEventListener("change", event => {
       const label = document.getElementById("landfill-base");
       const input = label.querySelector("input");
       label.hidden = input.disabled = event.target.value !== "constant";
       input.required = !input.disabled;
     });
-    initRegistryMap(current, render);
+    const location = document.getElementById("object-location");
+    let mapInitialized = false;
+    location.addEventListener("toggle", () => {
+      if (location.isConnected && location.open && !mapInitialized) { mapInitialized = true; initRegistryMap(current, render); }
+    });
+    document.getElementById("show-location")?.addEventListener("click", () => {
+      location.open = true;
+      location.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    for (const section of expanded) {
+      const element = document.getElementById(section);
+      if (element) element.open = true;
+    }
   };
   render(item);
+  window.scrollTo({ top: 0 });
 }
 
 window.renderLandfillRegistry = renderLandfillRegistry;

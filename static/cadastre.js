@@ -140,8 +140,16 @@ function polygonOverlay(style, zIndex) {
 }
 
 async function renderCadastreMap() {
+  const view = state.view;
+  const objects = await api("/api/landfills");
+  if (view !== state.view) return;
+  const selected = objects.find(item => item.id === state.context.landfillId);
   content.innerHTML = `
-    ${heading("Кадастровая карта", "EvaMaps с участками Самарской области из ГИСОГД. Для расчёта пересечений загрузите КПТ или GeoJSON.")}
+    ${heading("Кадастровая карта", "Найдите объект реестра, проверьте границы и участки. Отчёты и план работ доступны в карточке объекта.")}
+    <div class="card card-pad object-context registry-section"><div class="registry-actions"><label class="field">Объект реестра<select id="map-registry-object"><option value="">Все объекты</option>${objects.map(l => `<option value="${l.id}" ${l.id === selected?.id ? "selected" : ""}>${escapeHtml(l.name)}${l.polygon_json ? "" : " · границы ещё не указаны"}</option>`).join("")}</select></label>
+      ${selected ? `<button class="btn btn-primary" data-nav="landfills" data-object="${selected.id}">Открыть карточку объекта</button><button class="btn" data-nav="upload" data-object="${selected.id}">Анализ материалов объекта</button>` : `<button class="btn" data-nav="landfills">Перейти в реестр</button>`}</div>
+      <p class="registry-note">${selected ? `<strong>${escapeHtml(selected.name)}</strong> · ${selected.polygon_json ? "Границы объекта выделены на карте." : "Границ пока нет. Нарисуйте контур и сохраните его в карточку."}` : "Выберите объект в списке или нажмите на его метку. Без выбора объекта контур используется только для расчёта."}</p>
+    </div>
     <div class="card card-pad cadastre-card">
       <div class="cadastre-toolbar">
         <form id="cadastre-search-form" class="cadastre-search-row">
@@ -201,6 +209,19 @@ async function renderCadastreMap() {
     return;
   }
   const map = new E.Map(mapElement, { center: SAMARA_PLACES[0][1], zoom: 17, maxZoom: 19, fullscreenControl: true });
+  document.getElementById("map-registry-object").onchange = event => setPage("map", { landfillId: event.target.value });
+  const registryLayer = E.layerGroup();
+  for (const item of objects.filter(item => item.polygon_json)) {
+    const geometry = JSON.parse(item.polygon_json);
+    for (const rings of polygonParts(geometry)) {
+      registryLayer.addLayer(E.polygon(rings, { color: item.id === selected?.id ? "#d9464d" : "#16856b", weight: 3, fillOpacity: 0.14 }));
+    }
+    const icon = document.createElement("button");
+    icon.type = "button"; icon.className = "map-object-marker"; icon.textContent = item.name; icon.title = "Открыть карточку объекта";
+    icon.addEventListener("click", event => { event.stopPropagation(); setPage("landfills", { landfillId: item.id }); });
+    registryLayer.addLayer(E.marker([item.center_lon, item.center_lat], { icon }));
+  }
+  if (selected?.polygon_json) map.fitBounds(polygonBounds([JSON.parse(selected.polygon_json)]), { padding: 50, maxZoom: 18 });
   const themes = E.themeLayers();
   const satellite = new E.TileLayer({
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -289,8 +310,8 @@ async function renderCadastreMap() {
     osmTimer = window.setTimeout(() => { void loadOsmContext(); }, 350);
   };
   const layers = E.layersControl(themes, {
-    "Спутник Esri": satellite, "Участки НСПД": nspdParcels, "Здания и земли OSM": osmContext,
-  }).addTo(map);
+    "Спутник Esri": satellite, "Участки НСПД": nspdParcels, "Здания и земли OSM": osmContext, "Реестр свалок": registryLayer,
+  }, { overlaysOn: ["Реестр свалок"] }).addTo(map);
   map.on("moveend", scheduleOsmContext).on("resize", scheduleOsmContext);
 
   const status = document.querySelector("#cadastre-status");
@@ -576,7 +597,16 @@ async function renderCadastreMap() {
         <thead><tr><th>Участок</th><th>Категория земель</th><th>Вид использования</th><th>Площадь, м²</th><th>Доля</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`
         : `<div class="empty-inline">Контур не пересекает участки загруженных слоёв.</div>`}
-      <div class="contour-export"><button id="contour-export" class="btn" type="button">Скачать контур (GeoJSON)</button></div>`;
+      <div class="contour-export"><button id="contour-export" class="btn" type="button">Скачать контур (GeoJSON)</button>
+        ${selected?.status === "new" ? `<button id="save-object-map-contour" type="button" class="btn btn-primary">Сохранить границы в «${escapeHtml(selected.name)}»</button>` : ""}</div>`;
+    document.getElementById("save-object-map-contour")?.addEventListener("click", async event => {
+      event.currentTarget.disabled = true;
+      try {
+        await lfJSON(`${lfPath(selected.id)}/contour`, "PUT", { geometry: lastContour });
+        toast("Границы сохранены в карточке объекта.");
+        setPage("landfills", { landfillId: selected.id });
+      } catch (error) { toast(error.message, "error"); if (event.target.isConnected) event.target.disabled = false; }
+    });
     document.querySelector("#contour-export").addEventListener("click", () => {
       downloadJson("dump-contour.geojson", {
         type: "Feature",

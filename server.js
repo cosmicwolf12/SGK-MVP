@@ -1491,6 +1491,7 @@ async function handleRequest(request, response) {
       await db.transaction(async tx => {
         for (const job of batch) {
           await insertAnalysis(tx, { ...job, operator: settings.operator, zone: settings.zone });
+          await landfillApi.linkSubmission(tx, job.id, upload.fields, actor);
           await logActivity(actor, "info", job.kind === "archive"
             ? `Запущен анализ ${job.sourceFileCount} фотографий из архива ${job.sourceName}`
             : `Запущен анализ файла ${job.sourceName}`, job.id, tx);
@@ -1524,6 +1525,7 @@ async function handleRequest(request, response) {
       const sourceName = driveId ? `Google Drive · ${driveId}` : new URL(streamUrl).hostname || "stream";
       await db.transaction(async tx => {
         await insertAnalysis(tx, { id, sourceName, kind, conf: settings.conf, operator: settings.operator, zone: settings.zone, actor });
+        await landfillApi.linkSubmission(tx, id, form, actor);
         await logActivity(actor, "info", driveId
           ? `Запущено скачивание и анализ файла Google Drive: ${sourceName}`
           : `Запущен анализ потока ${sourceName}`, id, tx);

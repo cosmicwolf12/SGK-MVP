@@ -89,7 +89,7 @@ before(async () => {
       try {
         assert.deepEqual(await migrateSnapshot(snapshot, destination), {
           analyses: 1, detections: 1, classifications: 0, activity_logs: 105, reports: 1, cadastre_layers: 1, cadastre_parcels: 1,
-          landfills: 0, landfill_surveys: 0, landfill_events: 0,
+          landfills: 0, landfill_stages: 0, landfill_materials: 0, landfill_surveys: 0, landfill_events: 0,
         });
         await assert.rejects(migrateSnapshot(snapshot, destination), /not empty/);
         assert.equal((await destination.get("SELECT count(*) n FROM activity_logs")).n, 105);
@@ -588,6 +588,59 @@ test("keeps draft areas separate and counts overlapping official cadastral polyg
   await fetchAuthorized(`${baseUrl}/api/cadastre/layers/${layerId}`, { method: "DELETE" });
   const logs = await fetchAuthorized(`${baseUrl}/api/logs`).then(response => response.json());
   assert.ok(logs.some(item => item.message.startsWith(`Реестр свалок №${id.slice(0, 8)}:`)));
+});
+
+test("links completed results without files, keeps custom multi-year stages and requires final evidence for closure", async () => {
+  const create = name => landfillRequest('/api/landfills', 'POST', { name }).then(r => r.json());
+  const object = await create('План на несколько лет');
+  const other = await create('Другой объект');
+  const url = `/api/landfills/${object.id}`;
+  const stageBody = { name: 'Согласования на 2028–2029 годы', start_on: '2028-01-01', due_on: '2029-12-31', assignee: 'Отдел', notes: 'Подготовить документы' };
+  const stageResponse = await landfillRequest(`${url}/stages`, 'POST', stageBody);
+  assert.equal(stageResponse.status, 200);
+  const [stage] = (await stageResponse.json()).stages;
+  assert.equal(stage.name, stageBody.name);
+  const beforeRejected = await fetchAuthorized(`${baseUrl}/api/analyses`).then(r => r.json());
+  const rejectedUpload = new FormData();
+  rejectedUpload.set('files', new Blob(['test']), 'wrong-object.jpg');
+  rejectedUpload.set('landfill_id', other.id);
+  rejectedUpload.set('stage_id', stage.id);
+  rejectedUpload.set('captured_on', '2026-01-01');
+  rejectedUpload.set('evidence_kind', 'baseline');
+  assert.equal((await fetchAuthorized(`${baseUrl}/api/analyses`, { method: 'POST', body: rejectedUpload })).status, 400);
+  assert.equal((await fetchAuthorized(`${baseUrl}/api/analyses`).then(r => r.json())).length, beforeRejected.length, 'invalid association rolls back the analysis upload');
+  assert.equal((await landfillRequest(`${url}/stages/${stage.id}`, 'PATCH', { ...stageBody, status: 'completed' })).status, 200);
+  assert.equal((await fetchAuthorized(`${baseUrl}${url}`).then(r => r.json())).status, 'new', 'a completed stage must not close the object');
+  assert.equal((await landfillRequest(`${url}/stages`, 'POST', { ...stageBody, start_on: '2030-01-01' })).status, 400);
+  const ids = Array.from({ length: 4 }, () => crypto.randomUUID().replaceAll('-', ''));
+  const database = await openDatabase(testDbSettings, path.join(dataDirectory, 'inspection.sqlite3'));
+  try {
+    for (const [i, id] of ids.entries()) await database.run(`INSERT INTO analyses(id,source_name,kind,status,created_at,operator,zone,confidence)
+      VALUES(?,?,'archive',?,'2026-01-01T00:00:00Z','Оператор','Участок',0.25)`, id, `Обследование ${i}.zip`, i === 3 ? 'failed' : 'completed');
+  } finally { await database.close(); }
+  const attach = (analysisId, kind, captured, stageId = stage.id) => landfillRequest(`${url}/materials`, 'POST', {
+    analysis_id: analysisId, kind, captured_on: captured, stage_id: stageId,
+  });
+  assert.equal((await attach(ids[0], 'baseline', '2026-01-01')).status, 200);
+  assert.equal((await attach(ids[0], 'baseline', '2026-01-01')).status, 409, 'duplicate association');
+  assert.equal((await attach(ids[3], 'follow_up', '2026-01-02')).status, 400, 'failed analysis is not evidence');
+  assert.equal((await landfillRequest(`/api/landfills/${other.id}/materials`, 'POST', { analysis_id: ids[1], kind: 'intermediate', captured_on: '2026-01-02', stage_id: stage.id })).status, 400, 'stage must belong to the object');
+  assert.equal((await attach(ids[1], 'intermediate', '2026-01-02')).status, 200);
+  assert.equal((await fetch(`${baseUrl}/api/landfill-materials`)).status, 401);
+  const links = await fetchAuthorized(`${baseUrl}/api/landfill-materials`).then(r => r.json());
+  assert.ok(links.some(l => l.analysis_id === ids[0] && l.stage_name === stageBody.name && l.landfill_id === object.id));
+  await landfillRequest(`${url}/contour`, 'PUT', { geometry: registryContour });
+  const action = (action, fields = {}) => landfillRequest(`${url}/workflow`, 'POST', { action, ...fields });
+  await action('confirm'); await action('assign', { assignee: 'Отдел', due_on: '2029-12-31' });
+  assert.equal((await action('resolve', { note: 'Промежуточный выезд' })).status, 409);
+  assert.equal((await attach(ids[2], 'follow_up', '2026-01-03')).status, 200);
+  const closed = await action('resolve', { note: 'Контроль подтвердил результат' });
+  assert.equal(closed.status, 200);
+  assert.equal((await closed.json()).status, 'resolved');
+  assert.equal((await landfillRequest(`${url}/stages`, 'POST', stageBody)).status, 409);
+  const pdf = await fetchAuthorized(`${baseUrl}${url}/report.pdf`);
+  assert.equal(pdf.status, 200);
+  assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), '%PDF');
 });
 
 test("processes GeoTIFF and DSM, then closes the case only after a later documented survey", {
